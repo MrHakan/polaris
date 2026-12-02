@@ -192,7 +192,7 @@ function frame(now) {
     if (now - app.lastPanel > 200) { renderPanel(); app.lastPanel = now; }
     if (app.follow) centerOnShip();
   }
-  if (app.tab === 'chart' && app.dirtyMap) { renderMap(); app.dirtyMap = false; }
+  if (app.tab === 'chart' && app.dirtyMap) { app.dirtyMap = false; renderMap(); }
   else if (app.tab === '3d' && app.view3d && app.state) { try { app.view3d.render(app.state); } catch (e) { tabError('3d', e); } }
   else if (app.tab === 'radar' && app.radarView && app.state) { try { app.radarView.render(app.state, now); } catch (e) { tabError('radar', e); } }
   requestAnimationFrame(frame);
@@ -507,7 +507,13 @@ function renderMap() {
   const [x0, y0] = toScreen(0, w.height);
   const sw = w.width * app.view.scale, sh = w.height * app.view.scale;
 
-  if (s.iceVersion !== app.iceVersionDrawn || app.mode !== app.modeDrawn || (app.mode === 'rio' && s.rioKey !== app.rioKeyDrawn)) buildIceImage();
+  const stale = s.iceVersion !== app.iceVersionDrawn || (app.mode === 'rio' && s.rioKey !== app.rioKeyDrawn);
+  // While playing fast, rebuild the ice image at most every 400 ms (the natural floe texture is the costly one).
+  const now = performance.now();
+  if (app.mode !== app.modeDrawn || !app.iceImg || (stale && (!app.playing || now - (app.lastIceBuild ?? 0) > (app.mode === 'natural' ? 600 : 250)))) {
+    buildIceImage();
+    app.lastIceBuild = now;
+  } else if (stale) app.dirtyMap = true;
 
   ctx.imageSmoothingEnabled = false;
   ctx.drawImage(app.static.depth, x0, y0, sw, sh);
