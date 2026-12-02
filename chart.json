@@ -1,0 +1,92 @@
+{
+  "name": "Polaris Sound (synthetic training area)",
+  "note": "Synthetic area for training only. Islands, depths, ice and icebergs are generated; not a real chart.",
+  "origin": { "lat": 79.75, "lon": 16.0 },
+  "width_nm": 32,
+  "height_nm": 26,
+  "cell_nm": 0.2,
+  "start_utc": "06:00",
+  "date": "2026-05-24",
+  "ship": {
+    "name": "MV Polar Tern (fictional)",
+    "loa_m": 150, "beam_m": 24, "draft_m": 8.5,
+    "ice_class": "PC5", "polar_category": "B", "pst_c": -30,
+    "v_ow_kn": 15, "v_plan_kn": 12, "min_ukc_m": 1.5,
+    "accel_kn_min": 1.0, "decel_kn_min": 2.0, "rot_deg_min": 30,
+    "gnss_compass": true, "echo_sounders": 2, "searchlights": 2
+  },
+  "islands": [
+    { "name": "Vestøya", "cx": 4.6, "cy": 17.6, "r": 3.4, "elong": 1.5, "rot": 70, "rough": 0.32, "seed": 11, "h_m": 380 },
+    { "name": "Kvitøya", "cx": 25.6, "cy": 4.6, "r": 3.9, "elong": 1.3, "rot": 15, "rough": 0.3, "seed": 23, "h_m": 450,
+      "glacier": { "dir": 315, "spread": 48 } },
+    { "name": "Nordland", "cx": 20.0, "cy": 33.2, "r": 9.8, "elong": 1.65, "rot": 0, "rough": 0.12, "seed": 37, "h_m": 620, "ice_cap": true },
+    { "name": "Skjæret", "cx": 13.0, "cy": 13.8, "r": 0.55, "elong": 1.3, "rot": 30, "rough": 0.25, "seed": 41, "h_m": 60 },
+    { "name": "Kobbeholmen", "cx": 19.0, "cy": 20.9, "r": 0.45, "elong": 1.2, "rot": 110, "rough": 0.25, "seed": 43, "h_m": 40 }
+  ],
+  "banks": [
+    { "name": "Tarebanken", "cx": 8.0, "cy": 9.9, "r": 1.1, "depth": 7.0 },
+    { "name": "Isbjørnbanken", "cx": 27.6, "cy": 14.4, "r": 1.4, "depth": 9.0 },
+    { "name": "Fjordterskel", "cx": 20.6, "cy": 10.4, "r": 0.9, "depth": 14.0 }
+  ],
+  "glacier_fronts": [
+    { "name": "Kvitbreen front", "x": 22.6, "y": 7.6, "reach_nm": 3.5 }
+  ],
+  "route": {
+    "plan_kn": 12,
+    "waypoints": [
+      { "name": "WP0", "x": 2.0, "y": 2.5 },
+      { "name": "WP1", "x": 11.5, "y": 9.0 },
+      { "name": "WP2", "x": 17.0, "y": 15.5 },
+      { "name": "WP3", "x": 24.5, "y": 18.5 },
+      { "name": "WP Last", "x": 30.6, "y": 22.5 }
+    ]
+  },
+  "regimes": [
+    { "id": "A", "name": "Open water", "poly": [[-1, -1], [33, -1], [33, 27], [-1, 27]], "conc": {} },
+    { "id": "B", "name": "Marginal ice zone", "form": "2",
+      "poly": [[-1, 5.6], [5, 3.2], [9, 1.0], [11.5, -1], [16.2, -1], [13, 3], [8, 6.5], [2, 9.5], [-1, 10.6]],
+      "conc": { "gw": 1.5, "grey": 1.0, "tfy1": 0.6 } },
+    { "id": "C", "name": "Open drift", "form": "3", "ridged": 0.5, "sail_m": 0.6,
+      "poly": [[-1, 10.6], [2, 9.5], [8, 6.5], [13, 3], [16.2, -1], [21.2, -1], [19, 4], [15, 8], [11, 11.5], [6, 14], [-1, 15.2]],
+      "conc": { "tfy2": 3.0, "mfyt": 2.0, "gw": 1.0 } },
+    { "id": "D", "name": "Close pack", "form": "4", "ridged": 2.0, "sail_m": 1.0,
+      "poly": [[-1, 15.2], [6, 14], [11, 11.5], [15, 8], [19, 4], [21.2, -1], [33, -1], [33, 10], [25, 12], [20, 14.5], [14, 17], [8, 19.5], [-1, 21.2]],
+      "conc": { "mfy": 4.0, "tfy2": 3.0, "grey": 1.0 } },
+    { "id": "E", "name": "Very close pack", "form": "5", "ridged": 3.0, "sail_m": 1.4,
+      "poly": [[-1, 21.2], [8, 19.5], [14, 17], [20, 14.5], [25, 12], [33, 10], [33, 27], [-1, 27]],
+      "conc": { "mfy": 5.0, "tkfy": 3.0, "sy": 1.0, "new": 0.6, "hmy": 0.2 } },
+    { "id": "F", "name": "Flaw lead", "form": "X", "near": { "island": "Nordland", "min_nm": 2.0, "max_nm": 3.0 },
+      "conc": { "new": 1.2, "grey": 0.4 } },
+    { "id": "G", "name": "Fast ice", "form": "8", "fast": true, "ridged": 1.0, "sail_m": 0.8,
+      "near": { "island": "Nordland", "min_nm": 0, "max_nm": 2.0 },
+      "conc": { "tkfy": 10.0 } },
+    { "id": "H", "name": "Old-ice tongue (ice chart update)", "form": "5", "ridged": 3.5, "sail_m": 1.8,
+      "poly": [], "conc": {} }
+  ],
+  "bergs": [
+    { "id": "B1", "x": 21.4, "y": 9.3, "size": "large" },
+    { "id": "B2", "x": 20.8, "y": 15.9, "size": "medium" },
+    { "id": "B3", "x": 19.4, "y": 8.0, "size": "medium" },
+    { "id": "B4", "x": 18.4, "y": 10.3, "size": "small" },
+    { "id": "B5", "x": 12.8, "y": 6.6, "size": "small" },
+    { "id": "B6", "x": 6.0, "y": 20.4, "size": "very_large" },
+    { "id": "B7", "x": 25.6, "y": 16.6, "size": "medium" },
+    { "id": "B8", "x": 19.8, "y": 9.6, "size": "bergy_bit" },
+    { "id": "B9", "x": 17.6, "y": 9.0, "size": "bergy_bit" },
+    { "id": "B10", "x": 20.5, "y": 11.4, "size": "bergy_bit" },
+    { "id": "B11", "x": 9.3, "y": 5.4, "size": "bergy_bit" },
+    { "id": "G1", "x": 18.9, "y": 9.9, "size": "growler" },
+    { "id": "G2", "x": 17.2, "y": 10.6, "size": "growler" },
+    { "id": "G3", "x": 16.4, "y": 11.6, "size": "growler" },
+    { "id": "G4", "x": 14.6, "y": 12.0, "size": "growler" },
+    { "id": "G5", "x": 7.2, "y": 4.3, "size": "growler" },
+    { "id": "G6", "x": 23.0, "y": 17.4, "size": "growler" }
+  ],
+  "env0": {
+    "wind_kn": 12, "wind_dir": 30,
+    "current_kn": 0.15, "current_dir": 70,
+    "air_c": -5, "sea_c": -1.6,
+    "vis_nm": 8, "sea_state": 3, "snow_mmh": 0,
+    "daylight_24h": true, "ice_chart_age_h": 6
+  }
+}

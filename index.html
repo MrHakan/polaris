@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="description" content="Polar navigation simulator: automatic WMO Egg Codes, POLARIS RIO, ice deformation, icebergs, Polar Code ice radar and a 3D view.">
+  <title>POLARIS Polar Navigation Simulator</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar" aria-label="Simulation controls">
+      <div class="topbar-row topbar-primary">
+        <div class="brand">
+          <span class="brand-title">POLARIS</span>
+          <span class="brand-sub">Polar Navigation Simulator</span>
+        </div>
+
+        <div class="scenario-group">
+          <label for="scenario-select" class="sr-only">Scenario</label>
+          <select id="scenario-select" class="scenario-select" aria-label="Select scenario">
+            <option value="">Loading scenarios…</option>
+          </select>
+          <button type="button" id="btn-edit-custom" class="btn btn-secondary" aria-expanded="false" aria-controls="custom-editor">Custom…</button>
+          <label class="class-field" title="Ship ice class (POLARIS RIV row)">
+            <span class="field-label">Ice class</span>
+            <select id="class-select" class="class-select" aria-label="Ship ice class"></select>
+          </label>
+        </div>
+
+        <div class="transport-group" role="group" aria-label="Playback controls">
+          <button type="button" id="btn-play" class="btn btn-primary" aria-label="Play simulation">
+            <span id="play-icon" aria-hidden="true">▶</span><span id="play-label">Play</span>
+          </button>
+          <button type="button" id="btn-goto-tsim" class="btn btn-secondary" title="Jump to the trigger time T_sim">Go to T<sub>sim</sub></button>
+          <button type="button" id="btn-reset" class="btn btn-secondary" title="Back to the start of the passage">Reset</button>
+        </div>
+
+        <div class="speed-group" role="group" aria-label="Simulation speed">
+          <button type="button" class="btn btn-speed" data-speed="1" aria-pressed="false">×1</button>
+          <button type="button" class="btn btn-speed" data-speed="10" aria-pressed="false">×10</button>
+          <button type="button" class="btn btn-speed" data-speed="60" aria-pressed="true">×60</button>
+          <button type="button" class="btn btn-speed" data-speed="300" aria-pressed="false">×300</button>
+          <button type="button" class="btn btn-speed" data-speed="900" aria-pressed="false">×900</button>
+        </div>
+      </div>
+
+      <div class="topbar-row topbar-timeline">
+        <div class="slider-wrap">
+          <label for="time-slider" class="slider-label"><span id="slider-clock" class="mono">06:00:00</span></label>
+          <div class="slider-track-box">
+            <input type="range" id="time-slider" class="time-slider" min="0" max="32400" step="10" value="0" aria-label="Simulation time">
+            <div id="tsim-marker" class="tsim-marker" title="Trigger time T_sim" aria-hidden="true"><span class="tsim-marker-label">T<sub>sim</sub></span></div>
+            <div id="slider-ticks" class="slider-ticks" aria-hidden="true"></div>
+          </div>
+        </div>
+        <p id="scenario-desc" class="scenario-desc" aria-live="polite">—</p>
+      </div>
+
+      <section id="custom-editor" class="custom-editor" aria-label="Custom trigger editor" hidden>
+        <div class="custom-editor-head">
+          <div class="custom-tsim-field">
+            <label for="custom-tsim">T<sub>sim</sub> (UTC)</label>
+            <input type="time" id="custom-tsim" class="input-num mono" min="06:00" max="14:59" step="60" value="07:30">
+          </div>
+          <div class="custom-editor-actions">
+            <button type="button" id="btn-add-trigger" class="btn btn-secondary">+ Trigger</button>
+            <button type="button" id="btn-apply-custom" class="btn btn-primary">Apply</button>
+          </div>
+        </div>
+        <div id="custom-triggers-list" class="custom-triggers-list"></div>
+      </section>
+
+      <div id="error-banner" class="error-banner" role="alert" hidden></div>
+    </header>
+
+    <main class="workspace">
+      <section class="view-pane" aria-label="Views">
+        <div class="view-tabs" role="tablist" aria-label="View">
+          <button type="button" role="tab" class="view-tab" id="tab-chart" aria-selected="true" aria-controls="view-chart">Ice chart</button>
+          <button type="button" role="tab" class="view-tab" id="tab-3d" aria-selected="false" aria-controls="view-3d">3D</button>
+          <button type="button" role="tab" class="view-tab" id="tab-radar" aria-selected="false" aria-controls="view-radar">Ice radar</button>
+          <span class="view-tabs-spacer"></span>
+          <span id="hud-clock" class="hud-clock mono" aria-hidden="true">06:00:00</span>
+        </div>
+
+        <!-- 2D ice chart -->
+        <div id="view-chart" class="view-panel" role="tabpanel" aria-labelledby="tab-chart">
+          <canvas id="map-canvas" class="map-canvas" tabindex="0" aria-label="Ice chart"></canvas>
+          <div class="map-toolbar" role="toolbar" aria-label="Map view controls">
+            <button type="button" id="btn-zoom-in" class="map-btn" title="Zoom in" aria-label="Zoom in">+</button>
+            <button type="button" id="btn-zoom-out" class="map-btn" title="Zoom out" aria-label="Zoom out">−</button>
+            <button type="button" id="btn-fit" class="map-btn map-btn-wide" title="Fit the area">Fit</button>
+            <label class="map-toggle" title="Keep the view on the own ship"><input type="checkbox" id="chk-follow"><span>Follow</span></label>
+          </div>
+          <div class="map-mode" role="group" aria-label="Ice colouring">
+            <label for="ice-mode" class="sr-only">Ice colouring</label>
+            <select id="ice-mode" class="map-select" aria-label="Ice colouring">
+              <option value="chart">Ice chart (WMO, regimes)</option>
+              <option value="ct">Concentration (cells)</option>
+              <option value="sod">Stage of development</option>
+              <option value="rio">POLARIS RIO (own class)</option>
+              <option value="natural">Natural (floes)</option>
+            </select>
+          </div>
+          <details class="map-layers">
+            <summary class="map-btn map-btn-wide">Layers</summary>
+            <div class="layers-menu">
+              <label class="layer-opt"><input type="checkbox" data-layer="eggs" checked> Egg Codes</label>
+              <label class="layer-opt"><input type="checkbox" data-layer="regimes" checked> Regime boundaries</label>
+              <label class="layer-opt"><input type="checkbox" data-layer="pressure" checked> Pressure / ridging</label>
+              <label class="layer-opt"><input type="checkbox" data-layer="depth" checked> Depth contours</label>
+              <label class="layer-opt"><input type="checkbox" data-layer="route" checked> Route &amp; look-ahead</label>
+              <label class="layer-opt"><input type="checkbox" data-layer="bergs" checked> Icebergs &amp; stand-off</label>
+              <label class="layer-opt"><input type="checkbox" data-layer="arpa" checked> ARPA tracks</label>
+              <label class="layer-opt"><input type="checkbox" data-layer="truth"> Ground truth (unreported ice)</label>
+              <label class="layer-opt"><input type="checkbox" data-layer="drift"> Ice drift vectors</label>
+              <label class="layer-opt"><input type="checkbox" data-layer="grid" checked> Lat/lon grid</label>
+            </div>
+          </details>
+          <div id="map-info" class="map-info mono" aria-live="off"></div>
+          <div id="busy" class="busy" hidden><span class="spinner" aria-hidden="true"></span><span id="busy-text">Computing…</span></div>
+        </div>
+
+        <!-- 3D -->
+        <div id="view-3d" class="view-panel" role="tabpanel" aria-labelledby="tab-3d" hidden>
+          <canvas id="canvas-3d" class="view-canvas" aria-label="3D view"></canvas>
+          <div class="view-controls" role="group" aria-label="Camera">
+            <button type="button" class="btn btn-chip" data-cam="chase" aria-pressed="true">Chase</button>
+            <button type="button" class="btn btn-chip" data-cam="bridge" aria-pressed="false">Bridge</button>
+            <button type="button" class="btn btn-chip" data-cam="orbit" aria-pressed="false">Orbit</button>
+            <button type="button" class="btn btn-chip" data-cam="top" aria-pressed="false">Top</button>
+          </div>
+          <p id="msg-3d" class="view-msg" hidden></p>
+        </div>
+
+        <!-- Radar -->
+        <div id="view-radar" class="view-panel view-radar" role="tabpanel" aria-labelledby="tab-radar" hidden>
+          <canvas id="canvas-radar" class="view-canvas" aria-label="Ice navigation radar PPI"></canvas>
+          <div class="radar-controls" role="group" aria-label="Radar controls">
+            <div class="rc-row">
+              <span class="rc-label">Range</span>
+              <button type="button" class="btn btn-chip" id="rad-range-down" aria-label="Range down">−</button>
+              <span id="rad-range" class="mono rc-val">6 nm</span>
+              <button type="button" class="btn btn-chip" id="rad-range-up" aria-label="Range up">+</button>
+            </div>
+            <div class="rc-row" role="group" aria-label="Band">
+              <span class="rc-label">Band</span>
+              <button type="button" class="btn btn-chip" data-band="auto" aria-pressed="true">Auto</button>
+              <button type="button" class="btn btn-chip" data-band="X" aria-pressed="false">X</button>
+              <button type="button" class="btn btn-chip" data-band="S" aria-pressed="false">S</button>
+            </div>
+            <div class="rc-row" role="group" aria-label="Orientation">
+              <span class="rc-label">Mode</span>
+              <button type="button" class="btn btn-chip" data-orient="north" aria-pressed="true">N-up</button>
+              <button type="button" class="btn btn-chip" data-orient="head" aria-pressed="false">H-up</button>
+            </div>
+            <div class="rc-row" role="group" aria-label="Ice mode">
+              <span class="rc-label">Ice mode</span>
+              <button type="button" class="btn btn-chip" data-icemode="auto" aria-pressed="true">Auto</button>
+              <button type="button" class="btn btn-chip" data-icemode="on" aria-pressed="false">On</button>
+              <button type="button" class="btn btn-chip" data-icemode="off" aria-pressed="false">Off</button>
+            </div>
+            <label class="rc-row"><span class="rc-label">Gain</span><input type="range" id="rad-gain" min="0" max="1" step="0.05" value="0.7"></label>
+            <label class="rc-row"><span class="rc-label">Sea</span><input type="range" id="rad-sea" min="0" max="1" step="0.05" value="0.3"></label>
+            <label class="rc-row"><span class="rc-label">Rain</span><input type="range" id="rad-rain" min="0" max="1" step="0.05" value="0.2"></label>
+          </div>
+          <p id="msg-radar" class="view-msg" hidden></p>
+        </div>
+      </section>
+
+      <aside class="side-panel" aria-label="Navigation data and ANS output">
+        <section class="panel-card status-card" aria-label="Passage status">
+          <div class="status-top">
+            <div class="clock-block">
+              <span class="field-label">UTC</span>
+              <span id="val-clock" class="clock-value mono">—</span>
+            </div>
+            <div class="status-badges">
+              <span id="val-status" class="status-badge status-neutral">—</span>
+              <span id="val-trigger-badge" class="trigger-badge" hidden>Trigger active</span>
+            </div>
+          </div>
+          <dl class="kv-grid">
+            <div><dt>Leg</dt><dd id="val-leg">—</dd></div>
+            <div><dt>Position</dt><dd id="val-pos" class="mono">—</dd></div>
+            <div><dt>Remaining / ETA</dt><dd id="val-eta" class="mono">—</dd></div>
+            <div><dt>Ship</dt><dd id="val-shipname">—</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel-card polaris-card" aria-label="POLARIS">
+          <div class="card-header">
+            <h2 class="card-title">POLARIS <span class="muted">MSC.1/Circ.1519</span></h2>
+            <span id="val-pol-table" class="count-pill mono">—</span>
+          </div>
+          <div id="rio-box" class="rio-hero rio-neutral">
+            <div class="rio-main">
+              <span class="field-label">RIO</span>
+              <span id="val-rio" class="rio-number mono">—</span>
+            </div>
+            <div class="rio-side">
+              <span id="val-rio-level" class="rio-level">—</span>
+              <span id="val-rio-sub" class="rio-sub mono">—</span>
+            </div>
+          </div>
+          <table class="terms-table mono" aria-label="RIO terms">
+            <thead><tr><th scope="col">Ice type</th><th scope="col">C</th><th scope="col">RIV</th><th scope="col">C·RIV</th></tr></thead>
+            <tbody id="rio-terms"><tr><td colspan="4" class="muted">—</td></tr></tbody>
+          </table>
+          <dl class="kv-grid compact">
+            <div><dt>RIO from Egg (chart)</dt><dd id="val-rio-chart" class="mono">—</dd></div>
+            <div><dt>Ahead (30 min) min RIO</dt><dd id="val-rio-ahead" class="mono">—</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel-card egg-card" aria-label="Egg Code of the ice regime encountered">
+          <div class="card-header">
+            <h2 class="card-title">Egg Code <span class="muted">auto, own regime</span></h2>
+            <span id="val-regime" class="count-pill">—</span>
+          </div>
+          <div class="egg-wrap">
+            <svg id="egg-svg" class="egg-svg" viewBox="0 0 160 200" overflow="visible" role="img" aria-label="Egg code symbol"></svg>
+            <dl id="egg-decode" class="egg-decode"></dl>
+          </div>
+          <p id="egg-line" class="egg-line mono">—</p>
+        </section>
+
+        <section class="panel-card" aria-label="Ship and ice">
+          <div class="card-header"><h2 class="card-title">Ship in ice</h2><span id="val-speed-reason" class="count-pill">—</span></div>
+          <dl class="metrics-grid">
+            <div class="metric-cell"><dt>STW / Order</dt><dd id="val-speed" class="mono">—</dd></div>
+            <div class="metric-cell"><dt>Attainable (h–v)</dt><dd id="val-vatt" class="mono">—</dd></div>
+            <div class="metric-cell"><dt>Safe speed</dt><dd id="val-vsafe" class="mono">—</dd></div>
+            <div class="metric-cell"><dt>Equiv. ice h<sub>eq</sub></dt><dd id="val-heq" class="mono">—</dd></div>
+            <div class="metric-cell"><dt>Ridged / sail</dt><dd id="val-ridge" class="mono">—</dd></div>
+            <div class="metric-cell"><dt>Pressure</dt><dd id="val-pressure">—</dd></div>
+            <div class="metric-cell"><dt>Ice drift</dt><dd id="val-drift" class="mono">—</dd></div>
+            <div class="metric-cell"><dt>Heading src</dt><dd id="val-heading">—</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel-card" aria-label="Environment and radar">
+          <details open>
+            <summary class="card-title">Environment &amp; radar</summary>
+            <dl class="detail-grid mono">
+              <div><dt>Wind</dt><dd id="val-wind">—</dd></div>
+              <div><dt>Current</dt><dd id="val-current">—</dd></div>
+              <div><dt>Air / PST</dt><dd id="val-air">—</dd></div>
+              <div><dt>Visibility</dt><dd id="val-vis">—</dd></div>
+              <div><dt>Sea state</dt><dd id="val-sea">—</dd></div>
+              <div><dt>Spray icing</dt><dd id="val-icing">—</dd></div>
+              <div><dt>Ice chart age</dt><dd id="val-chartage">—</dd></div>
+              <div><dt>Radar primary</dt><dd id="val-radar-band">—</dd></div>
+              <div><dt>Sea clutter X/S</dt><dd id="val-clutter">—</dd></div>
+              <div><dt>Growler assured</dt><dd id="val-growler">—</dd></div>
+              <div><dt>Antenna icing</dt><dd id="val-antenna">—</dd></div>
+              <div><dt>ARPA tracks</dt><dd id="val-tracks">—</dd></div>
+            </dl>
+          </details>
+        </section>
+
+        <section class="panel-card" aria-label="Polar Code checks">
+          <details open>
+            <summary class="card-title">Polar Code checks</summary>
+            <ul id="pc-list" class="pc-list"></ul>
+          </details>
+        </section>
+
+        <section class="panel-card" aria-label="Active alarms">
+          <div class="card-header"><h2 class="card-title">Active alarms</h2><span id="alarm-count" class="count-pill mono">0</span></div>
+          <div id="alarms-list" class="alarms-list" aria-live="polite"><p class="empty-msg">No active alarms</p></div>
+        </section>
+
+        <section class="panel-card" aria-label="Decision trace at T_sim">
+          <details id="trace-details" class="trace-details">
+            <summary class="card-header trace-summary">
+              <span class="card-title">Trace @T<sub>sim</sub> <span id="trace-tsim-tag" class="muted mono"></span></span>
+              <span id="trace-badge" class="count-pill">Pending</span>
+            </summary>
+            <div id="trace-container" class="trace-table-wrap"><p class="empty-msg">Run past T<sub>sim</sub> to see the rule cycle.</p></div>
+          </details>
+        </section>
+
+        <section class="panel-card log-card" aria-label="Output command log">
+          <div class="card-header"><h2 class="card-title">ANS command log</h2><span id="log-count" class="count-pill mono">0</span></div>
+          <ol id="command-log" class="command-log"><li class="empty-msg">No commands yet</li></ol>
+        </section>
+
+        <section class="panel-card legend-card" aria-label="Legend">
+          <details>
+            <summary class="card-title">Legend</summary>
+            <ul class="legend-grid">
+              <li><span class="swatch" style="background:#96c8ff"></span> &lt;1/10 open water</li>
+              <li><span class="swatch" style="background:#8cffa0"></span> 1–3/10 very open drift</li>
+              <li><span class="swatch" style="background:#ffff00"></span> 4–6/10 open drift</li>
+              <li><span class="swatch" style="background:#ff7d07"></span> 7–8/10 close drift</li>
+              <li><span class="swatch" style="background:#ff0000"></span> 9–10/10 very close / compact</li>
+              <li><span class="swatch" style="background:#969696"></span> Fast ice</li>
+              <li><span class="swatch swatch-pressure"></span> Ice pressure (hatch: slight → severe)</li>
+              <li><span class="swatch swatch-route"></span> Passage plan · active route · look-ahead</li>
+              <li><span class="swatch swatch-berg"></span> Iceberg ▲ / bergy bit ▴ / growler • with stand-off ring</li>
+              <li><span class="swatch swatch-arpa"></span> ARPA track + 6-min vector</li>
+              <li><span class="swatch swatch-truth"></span> Ground truth (unreported ice)</li>
+              <li><span class="swatch swatch-safety"></span> Safety contour (depth = draft + UKC)</li>
+            </ul>
+            <p class="legend-note">Synthetic training area — not for navigation. POLARIS tables from MSC.1/Circ.1519; ice, ship and radar models are illustrative (see README).</p>
+          </details>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <script type="module" src="./ui.mjs"></script>
+</body>
+</html>

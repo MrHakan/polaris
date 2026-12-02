@@ -1,0 +1,581 @@
+// ice.mjs — sea-ice field: regimes, drift, deformation (convergence -> ridging/pressure, divergence -> leads),
+// new-ice growth in open water. Pure (no DOM). Deterministic.
+//
+// Model (all OWN, illustrative — see README "# ASSUMPTION"):
+//  * Material description. Each cell carries the origin (ox, oy) of the ice now at its centre. Initial ice
+//    properties (partial concentrations per POLARIS type, floe form, ridging, regime) are sampled at the origin,
+//    so regime boundaries and floe textures drift without numerical blurring.
+//  * Drift = free drift (wind factor 2 % reduced in compact ice, 28° to the right of the wind, northern
+//    hemisphere) + surface current. Near land / fast ice the component towards the solid boundary is removed
+//    and the rest damped, so onshore drift converges (pressure, ridging) and offshore drift opens a flaw lead.
+//  * Deformation: div u (1/h) from the drift field. A material area factor J (stored as ln J) follows the
+//    continuity equation d(lnJ)/dt = −div u. Concentration = C0(origin) · J. When it would exceed 10/10,
+//    new ice rafts first, then the excess area becomes ridges (equivalent thickness `ridgeAdd`).
+//  * Freezing: open water skims over with new ice at a rate ∝ (−1.8 °C − T_air).
+//  * Pressure index 0..3 from the current convergence rate in compact ice (≥ 9.5/10).
+
+import { ICE_TYPES, NT, TYPE_INDEX, FORM_CODES } from "./tables.mjs";
+import { fbm, clamp, DEG, pointInPolygon, LAND_SEA } from "./world.mjs";
+
+export const ICE_STEP_S = 120;            // ice dynamics time step
+const WIND_FACTOR = 0.02;                 // free drift / wind speed
+const TURN_DEG = 28;                      // drift to the right of the wind (NH)
+const FREEZE_K = 0.035;                   // 1/h/°C new-ice skim rate of sheltered open water (leads)
+const RIDGE_TENTHS_PER_M = 6;             // ridged tenths per metre of added equivalent thickness
+const NO_ORIGIN = -1e6;
+// Convergence rate (1/h) thresholds for ice pressure slight / moderate / severe in compact ice (OWN).
+export const PRESSURE_CONV = Object.freeze([0.03, 0.07, 0.15]);
+
+const FORM_CODE_OF = FORM_CODES.map(f => f.code);
+const TYPE_H = Float64Array.from(ICE_TYPES, t => t.h);
+export const FORM_INDEX = Object.freeze(Object.fromEntries(FORM_CODES.map((f, i) => [f.code, i])));
+export const PRESSURE_LABELS = ["None", "Slight", "Moderate", "Severe"];
+
+/** Broken-ice factor per form code (OWN): floes are pushed aside, not all broken; level/fast ice = 1. */
+export const FORM_RESIST = Object.freeze({ "0": 0.3, "1": 0.3, "2": 0.35, "3": 0.4, "4": 0.45, "5": 0.5, "6": 0.65, "7": 0.8, "8": 1.0, "9": 0.5, "X": 0.6 });
+
+/**
+ * Equivalent level-ice thickness (m) a ship meets in a cell (OWN): concentration-weighted mean thickness ×
+ * (Ct/10)³ × broken-ice factor of the floe form, + ridge term 0.2 · ridged fraction · (sail + keel ≈ 3.85 sail).
+ */
+export function equivalentThickness(conc, ridgedTenths, sailM, formCode = "X", off = 0) {
+  let ct = 0, hs = 0;
+  for (let k = 0; k < NT; k++) { const c = conc[off + k]; ct += c; hs += c * TYPE_H[k]; }
+  if (ct <= 0) return 0;
+  const hMean = hs / ct;
+  const c = Math.min(ct, 10) / 10;
+  const ridge = 0.2 * (ridgedTenths / 10) * 3.85 * sailM;
+  return c * c * c * hMean * (FORM_RESIST[formCode] ?? 0.5) + c * ridge;
+}
+
+/**
+ * @param world  from buildWorld
+ * @param chart  chart.json (regimes, ...)
+ */
+export function createIceField(world, chart) {
+  const { nx, ny, cell, N, land } = world;
+  const regimes = (chart.regimes ?? []).map((r, i) => ({ ...r, idx: i }));
+
+  // Distance to a named island's coast (for "near" regimes), chamfer per island on demand.
+  const islandDist = new Map();
+  function distToIsland(name) {
+    if (islandDist.has(name)) return islandDist.get(name);
+    const isl = world.islands.find(s => s.name === name);
+    const d = new Float32Array(N).fill(1e9);
+    if (isl) {
+      // Land cells belonging to this island = land cells nearer this island's centre than any other.
+      for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+        const i = iy * nx + ix;
+        if (!land[i]) continue;
+        const x = (ix + 0.5) * cell, y = (iy + 0.5) * cell;
+        let best = null, bd = Infinity;
+        for (const s of world.islands) {
+          const dd = Math.hypot((x - s.cx) / ((s.elong ?? 1) * s.r), (y - s.cy) / s.r);
+          if (dd < bd) { bd = dd; best = s; }
+        }
+        if (best === isl) d[i] = 0;
+      }
+      chamfer(d, nx, ny, cell);
+    }
+    islandDist.set(name, d);
+    return d;
+  }
+
+  // ---------------------------------------------------------------------------------------------------
+  // Initial (material) fields on the grid
+  // ---------------------------------------------------------------------------------------------------
+  const c0 = new Float32Array(N * NT);
+  const floe0 = new Uint8Array(N).fill(FORM_INDEX.X);
+  const regime0 = new Uint8Array(N).fill(255);
+  const ridge0 = new Float32Array(N);
+  const sail0 = new Float32Array(N);
+  const fast = new Uint8Array(N);
+
+  for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+    const i = iy * nx + ix;
+    if (land[i] !== LAND_SEA) continue;
+    const x = (ix + 0.5) * cell, y = (iy + 0.5) * cell;
+    let reg = null;
+    for (const r of regimes) {
+      if (r.poly && pointInPolygon(x, y, r.poly)) reg = r;
+      else if (r.near) {
+        const d = distToIsland(r.near.island)[i];
+        if (d >= (r.near.min_nm ?? 0) && d < r.near.max_nm) reg = r;
+      }
+    }
+    if (!reg) continue;
+    regime0[i] = reg.idx;
+    if (reg.fast) fast[i] = 1;
+    const spec = reg.conc ?? {};
+    let ctSpec = 0;
+    for (const v of Object.values(spec)) ctSpec += v;
+    // Spatial modulation of the total concentration (floe-field patchiness), weaker in compact ice.
+    const n1 = fbm(x * 0.9, y * 0.9, 911, 4) - 0.5;
+    const amp = reg.fast ? 0 : ctSpec >= 9.5 ? 0.06 : 0.28;
+    const m = clamp(1 + amp * 2 * n1, 0, 10 / Math.max(ctSpec, 1e-6));
+    for (const [key, v] of Object.entries(spec)) {
+      const k = TYPE_INDEX[key];
+      if (k === undefined) throw new RangeError(`Unknown ice type ${key} in regime ${reg.id}`);
+      c0[i * NT + k] = v * m;
+    }
+    floe0[i] = FORM_INDEX[reg.form ?? "X"] ?? FORM_INDEX.X;
+    const rn = fbm(x * 1.7, y * 1.7, 1201, 3);
+    ridge0[i] = Math.max(0, (reg.ridged ?? 0) * (0.5 + rn));
+    sail0[i] = (reg.sail_m ?? 0) * (0.8 + 0.4 * rn);
+  }
+
+  const pristine = { c0: c0.slice(), floe0: floe0.slice(), regime0: regime0.slice(), ridge0: ridge0.slice(), sail0: sail0.slice() };
+
+  // Solid = land or fast ice: no drift, no material source.
+  const solid = new Uint8Array(N);
+  for (let i = 0; i < N; i++) solid[i] = land[i] || fast[i] ? 1 : 0;
+  const distSolid = new Float32Array(N).fill(1e9);
+  for (let i = 0; i < N; i++) if (solid[i]) distSolid[i] = 0;
+  chamfer(distSolid, nx, ny, cell);
+  // Outward normal of the solid boundary (gradient of distSolid).
+  const nxs = new Float32Array(N), nys = new Float32Array(N);
+  for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+    const i = iy * nx + ix;
+    const gx = (distSolid[iy * nx + Math.min(nx - 1, ix + 1)] - distSolid[iy * nx + Math.max(0, ix - 1)]);
+    const gy = (distSolid[Math.min(ny - 1, iy + 1) * nx + ix] - distSolid[Math.max(0, iy - 1) * nx + ix]);
+    const g = Math.hypot(gx, gy);
+    if (g > 0) { nxs[i] = gx / g; nys[i] = gy / g; }
+  }
+
+  // ---------------------------------------------------------------------------------------------------
+  // Dynamic state
+  // ---------------------------------------------------------------------------------------------------
+  const ox = new Float32Array(N), oy = new Float32Array(N);
+  const lnJ = new Float32Array(N), newIce = new Float32Array(N), ridgeAdd = new Float32Array(N);
+  const regime = new Uint8Array(N);
+  const u = new Float32Array(N), v = new Float32Array(N), div = new Float32Array(N), shear = new Float32Array(N);
+  // Derived
+  const conc = new Float32Array(N * NT), ct = new Float32Array(N), hEq = new Float32Array(N);
+  const ridged = new Float32Array(N), sail = new Float32Array(N), pressure = new Uint8Array(N), floe = new Uint8Array(N);
+  // Scratch
+  const tox = new Float32Array(N), toy = new Float32Array(N), tlnJ = new Float32Array(N), tnew = new Float32Array(N),
+    tridge = new Float32Array(N), treg = new Uint8Array(N);
+
+  const field = {
+    nx, ny, cell, N, world, regimes, fast, solid, distSolid,
+    c0, floe0, regime0, ridge0, sail0,
+    ox, oy, lnJ, newIce, ridgeAdd, regime, u, v, div, shear,
+    conc, ct, hEq, ridged, sail, pressure, floe,
+    version: 0, t: 0, lastStepT: -Infinity,
+    reset, step, derive, sample, concAt, regimeStats, applyIntrusion, velocityAt, materialAt
+  };
+
+  function reset() {
+    c0.set(pristine.c0); floe0.set(pristine.floe0); regime0.set(pristine.regime0);
+    ridge0.set(pristine.ridge0); sail0.set(pristine.sail0);
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+      const i = iy * nx + ix;
+      ox[i] = (ix + 0.5) * cell; oy[i] = (iy + 0.5) * cell;
+    }
+    lnJ.fill(0); newIce.fill(0); ridgeAdd.fill(0); u.fill(0); v.fill(0); div.fill(0); shear.fill(0);
+    regime.set(regime0);
+    field.t = 0; field.lastStepT = -Infinity;
+    derive(-15);
+    field.version++;
+  }
+
+  function blurSeaFluid(src, out) {
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+      const i = iy * nx + ix;
+      if (solid[i]) { out[i] = 0; continue; }
+      let sum = 0, n = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = iy + dy;
+        if (yy < 0 || yy >= ny) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = ix + dx;
+          if (xx < 0 || xx >= nx) continue;
+          const j = yy * nx + xx;
+          if (solid[j]) continue;
+          sum += src[j]; n++;
+        }
+      }
+      out[i] = sum / n;
+    }
+  }
+
+  // Bilinear sample of the initial (material) grid at material coordinates; out = NT partial concentrations.
+  function materialAt(mx, my, out) {
+    out.fill(0);
+    if (!(mx > NO_ORIGIN / 2)) return 0;
+    const gx = clamp(mx / cell - 0.5, 0, nx - 1.001), gy = clamp(my / cell - 0.5, 0, ny - 1.001);
+    const ix = Math.floor(gx), iy = Math.floor(gy), fx = gx - ix, fy = gy - iy;
+    const j0 = iy * nx + ix;
+    let tot = 0;
+    for (let q = 0; q < 4; q++) {
+      const j = q === 0 ? j0 : q === 1 ? j0 + 1 : q === 2 ? j0 + nx : j0 + nx + 1;
+      if (land[j]) continue; // no ice from land; fast-ice material is valid (fast ice is static anyway)
+      const w = q === 0 ? (1 - fx) * (1 - fy) : q === 1 ? fx * (1 - fy) : q === 2 ? (1 - fx) * fy : fx * fy;
+      if (w === 0) continue;
+      const o = j * NT;
+      for (let k = 0; k < NT; k++) out[k] += w * c0[o + k];
+    }
+    for (let k = 0; k < NT; k++) tot += out[k];
+    return tot;
+  }
+
+  const nearestIdx = (mx, my) => {
+    const ix = clamp(Math.floor(mx / cell), 0, nx - 1), iy = clamp(Math.floor(my / cell), 0, ny - 1);
+    return iy * nx + ix;
+  };
+
+  // ---------------------------------------------------------------------------------------------------
+  // Drift field
+  // ---------------------------------------------------------------------------------------------------
+  const cBlur = new Float32Array(N), tu = new Float32Array(N), tv = new Float32Array(N), tb = new Float32Array(N);
+  // Static mesoscale wind variation fields (direction ±6°, speed ±8 % over ~10 nm), computed once.
+  const windDirN = new Float32Array(N), windSpdN = new Float32Array(N);
+  for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+    const x = (ix + 0.5) * cell, y = (iy + 0.5) * cell, i = iy * nx + ix;
+    windDirN[i] = (fbm(x / 11, y / 11, 2101, 2) - 0.5) * 12 * DEG;
+    windSpdN[i] = 1 + (fbm(x / 10, y / 10, 2203, 2) - 0.5) * 0.16;
+  }
+
+  // Separable box blur of a field over sea cells (radius r cells), result in `out`.
+  function blurSea(src, out, r) {
+    for (let iy = 0; iy < ny; iy++) {
+      const row = iy * nx;
+      for (let ix = 0; ix < nx; ix++) {
+        let s = 0, n = 0;
+        for (let xx = Math.max(0, ix - r); xx <= Math.min(nx - 1, ix + r); xx++) {
+          if (land[row + xx]) continue;
+          s += src[row + xx]; n++;
+        }
+        tb[row + ix] = n ? s / n : 0;
+        tu[row + ix] = n;                      // sea-cell count per row window (weights for pass 2)
+      }
+    }
+    for (let ix = 0; ix < nx; ix++) {
+      for (let iy = 0; iy < ny; iy++) {
+        const i = iy * nx + ix;
+        if (land[i]) { out[i] = 0; continue; }
+        let s = 0, n = 0;
+        for (let yy = Math.max(0, iy - r); yy <= Math.min(ny - 1, iy + r); yy++) {
+          const j = yy * nx + ix, w = tu[j];
+          s += tb[j] * w; n += w;
+        }
+        out[i] = n ? s / n : 0;
+      }
+    }
+  }
+
+  function velocityField(env) {
+    const wTo = (env.windDir + 180) * DEG, W = env.windKn;
+    const cu = env.currentKn * Math.sin(env.currentDir * DEG), cv = env.currentKn * Math.cos(env.currentDir * DEG);
+    blurSea(ct, cBlur, 3);
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+      const i = iy * nx + ix;
+      if (solid[i]) { u[i] = 0; v[i] = 0; continue; }
+      const nd = windDirN[i], ns = windSpdN[i];
+      // Compact pack drifts slower (internal stress), from the regionally smoothed concentration.
+      const c = Math.min(cBlur[i], 10) / 10;
+      const alpha = WIND_FACTOR * (1 - 0.35 * c * c * c * c);
+      const dir = wTo + nd + TURN_DEG * DEG;           // clockwise turn = to the right
+      u[i] = W * ns * alpha * Math.sin(dir) + cu;
+      v[i] = W * ns * alpha * Math.cos(dir) + cv;
+    }
+    // Coherent pack: two smoothing passes (internal stress transmits motion), then the solid-boundary condition.
+    for (let pass = 0; pass < 2; pass++) {
+      blurSeaFluid(u, tu); blurSeaFluid(v, tv);
+      u.set(tu); v.set(tv);
+    }
+    for (let i = 0; i < N; i++) {
+      if (solid[i]) continue;
+      const ds = distSolid[i];
+      if (ds >= 1.6) continue;
+      let uu = u[i], vv = v[i];
+      const s = smoothstep(0.1, 1.6, ds);
+      // Component towards the solid boundary (−normal) removed progressively; tangential damped.
+      const un = uu * nxs[i] + vv * nys[i];
+      if (un < 0) { uu -= (1 - s) * un * nxs[i]; vv -= (1 - s) * un * nys[i]; }
+      const damp = 0.35 + 0.65 * s;
+      u[i] = uu * damp; v[i] = vv * damp;
+    }
+    // Divergence & shear (1/h): kn / nm.
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+      const i = iy * nx + ix;
+      if (solid[i]) { div[i] = 0; shear[i] = 0; continue; }
+      const iL = solid[i - 1] || ix === 0 ? i : i - 1, iR = ix === nx - 1 || solid[i + 1] ? i : i + 1;
+      const iD = iy === 0 || solid[i - nx] ? i : i - nx, iU = iy === ny - 1 || solid[i + nx] ? i : i + nx;
+      // One-sided towards a solid boundary uses the boundary velocity 0 (it is a wall).
+      const uL = ix > 0 && solid[i - 1] ? 0 : u[iL], uR = ix < nx - 1 && solid[i + 1] ? 0 : u[iR];
+      const vD = iy > 0 && solid[i - nx] ? 0 : v[iD], vU = iy < ny - 1 && solid[i + nx] ? 0 : v[iU];
+      const dxs = (ix > 0 && ix < nx - 1 ? 2 : 1) * cell, dys = (iy > 0 && iy < ny - 1 ? 2 : 1) * cell;
+      const dudx = (uR - uL) / dxs, dvdy = (vU - vD) / dys;
+      const dudy = (u[iU] - u[iD]) / dys, dvdx = (v[iR] - v[iL]) / dxs;
+      div[i] = dudx + dvdy;
+      shear[i] = Math.hypot(dudx - dvdy, dudy + dvdx);
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------------
+  // Step
+  // ---------------------------------------------------------------------------------------------------
+  const tmpC = new Float32Array(NT);
+
+  function step(dtS, env) {
+    field.t += dtS;
+    velocityField(env);
+    const dth = dtS / 3600;
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+      const i = iy * nx + ix;
+      if (solid[i]) { tox[i] = ox[i]; toy[i] = oy[i]; tlnJ[i] = lnJ[i]; tnew[i] = newIce[i]; tridge[i] = ridgeAdd[i]; treg[i] = regime[i]; continue; }
+      const x = (ix + 0.5) * cell, y = (iy + 0.5) * cell;
+      const xd = x - u[i] * dth, yd = y - v[i] * dth;
+      const gx = clamp(xd / cell - 0.5, 0, nx - 1.001), gy = clamp(yd / cell - 0.5, 0, ny - 1.001);
+      const jx = Math.floor(gx), jy = Math.floor(gy), fx = gx - jx, fy = gy - jy;
+      const j0 = jy * nx + jx;
+      let wv = 0, sx = 0, sy = 0, m = 0, sn = 0, sr = 0, bestW = -1, reg = regime[i];
+      for (let q = 0; q < 4; q++) {
+        const j = q === 0 ? j0 : q === 1 ? j0 + 1 : q === 2 ? j0 + nx : j0 + nx + 1;
+        const w = q === 0 ? (1 - fx) * (1 - fy) : q === 1 ? fx * (1 - fy) : q === 2 ? (1 - fx) * fy : fx * fy;
+        if (solid[j]) continue;                 // land / fast ice: no source (open water appears)
+        sn += w * newIce[j];
+        sr += w * ridgeAdd[j];
+        if (w > bestW) { bestW = w; reg = regime[j]; }
+        if (!(ox[j] > NO_ORIGIN / 2)) continue; // open water with no ice material
+        wv += w; sx += w * ox[j]; sy += w * oy[j]; m += w * Math.exp(lnJ[j]);
+      }
+      if (wv > 1e-6) {
+        tox[i] = sx / wv; toy[i] = sy / wv; tlnJ[i] = Math.log(Math.max(m, 1e-6));
+      } else {
+        tox[i] = NO_ORIGIN; toy[i] = NO_ORIGIN; tlnJ[i] = 0;
+      }
+      tnew[i] = sn; tridge[i] = sr; treg[i] = reg;
+    }
+    ox.set(tox); oy.set(toy); lnJ.set(tlnJ); newIce.set(tnew); ridgeAdd.set(tridge); regime.set(treg);
+
+    // Continuity, ridging, freezing.
+    const freeze = env.airC < -1.8 ? 1 - Math.exp(-FREEZE_K * (-1.8 - env.airC) * dth) : 0;
+    for (let i = 0; i < N; i++) {
+      if (solid[i]) continue;
+      const d = div[i] * dth;
+      lnJ[i] = clamp(lnJ[i] - d, -6, 3);
+      newIce[i] *= Math.exp(-d);
+      const ct0 = materialAt(ox[i], oy[i], tmpC);
+      let base = ct0 * Math.exp(lnJ[i]);
+      let total = base + newIce[i];
+      if (total > 10) {
+        let excess = total - 10;
+        const r = Math.min(newIce[i], excess);
+        newIce[i] -= r; excess -= r;
+        ridgeAdd[i] += r / 10 * ICE_TYPES[0].h * 2;  // rafted new ice (double layer)
+        if (excess > 1e-6 && ct0 > 0) {
+          let hs = 0;
+          for (let k = 0; k < NT; k++) hs += tmpC[k] * ICE_TYPES[k].h;
+          ridgeAdd[i] += excess / 10 * (hs / ct0);
+          base = 10 - newIce[i];
+          lnJ[i] = Math.log(base / ct0);
+        }
+        total = base + newIce[i];
+      }
+      // Sheltered open water (leads in the pack) skims over; open sea with waves does not (shelter = (C̄/10)²).
+      if (freeze > 0 && total < 10) {
+        const sh = Math.min(cBlur[i], 10) / 10;
+        newIce[i] += (10 - total) * freeze * sh * sh;
+      }
+    }
+    derive(env.airC);
+    field.lastStepT = field.t;
+    field.version++;
+  }
+
+  function derive() {
+    for (let i = 0; i < N; i++) {
+      const o = i * NT;
+      if (land[i]) {
+        for (let k = 0; k < NT; k++) conc[o + k] = 0;
+        ct[i] = 0; hEq[i] = 0; ridged[i] = 0; sail[i] = 0; pressure[i] = 0; floe[i] = FORM_INDEX.X;
+        continue;
+      }
+      let tot;
+      if (fast[i]) {
+        tot = 0;
+        for (let k = 0; k < NT; k++) { conc[o + k] = c0[o + k]; tot += c0[o + k]; }
+        floe[i] = FORM_INDEX["8"];
+        ridged[i] = ridge0[i]; sail[i] = sail0[i];
+      } else {
+        const ct0 = materialAt(ox[i], oy[i], tmpC);
+        const J = Math.exp(lnJ[i]);
+        tot = 0;
+        for (let k = 0; k < NT; k++) { const c = tmpC[k] * J; conc[o + k] = c; tot += c; }
+        conc[o + TYPE_INDEX.new] += newIce[i];
+        tot += newIce[i];
+        if (tot > 10) {                          // numerical overshoot guard
+          const s = 10 / tot;
+          for (let k = 0; k < NT; k++) conc[o + k] *= s;
+          tot = 10;
+        }
+        const j = ox[i] > NO_ORIGIN / 2 ? nearestIdx(ox[i], oy[i]) : -1;
+        const old = tot - newIce[i];
+        floe[i] = j < 0 || old < newIce[i] ? (newIce[i] > 0.5 ? FORM_INDEX["1"] : FORM_INDEX.X) : floe0[j];
+        const r0 = j < 0 ? 0 : ridge0[j] * Math.min(1, J);
+        ridged[i] = Math.min(10, r0 + RIDGE_TENTHS_PER_M * ridgeAdd[i]);
+        sail[i] = Math.max(j < 0 ? 0 : sail0[j], ridgeAdd[i] > 0.02 ? 0.6 + 2.2 * Math.sqrt(ridgeAdd[i]) : 0);
+        if (ct0 <= 0) floe[i] = newIce[i] > 0.5 ? FORM_INDEX["1"] : FORM_INDEX.X;
+      }
+      ct[i] = tot;
+      const conv = -div[i];
+      pressure[i] = tot < 9.5 || conv < PRESSURE_CONV[0] ? 0 : conv < PRESSURE_CONV[1] ? 1 : conv < PRESSURE_CONV[2] ? 2 : 3;
+      hEq[i] = equivalentThickness(conc, ridged[i], sail[i], FORM_CODE_OF[floe[i]], o);
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------------
+  // Queries
+  // ---------------------------------------------------------------------------------------------------
+  /** Partial concentrations at a point (bilinear of cell values). */
+  function concAt(x, y, out = new Float32Array(NT)) {
+    out.fill(0);
+    const gx = clamp(x / cell - 0.5, 0, nx - 1.001), gy = clamp(y / cell - 0.5, 0, ny - 1.001);
+    const ix = Math.floor(gx), iy = Math.floor(gy), fx = gx - ix, fy = gy - iy;
+    const ws = [(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy];
+    const is = [iy * nx + ix, iy * nx + ix + 1, (iy + 1) * nx + ix, (iy + 1) * nx + ix + 1];
+    let wsum = 0;
+    for (let q = 0; q < 4; q++) {
+      if (land[is[q]]) continue;
+      wsum += ws[q];
+      for (let k = 0; k < NT; k++) out[k] += ws[q] * conc[is[q] * NT + k];
+    }
+    if (wsum > 0 && wsum < 1) for (let k = 0; k < NT; k++) out[k] /= wsum;
+    return out;
+  }
+
+  function bil(arr, x, y) {
+    const gx = clamp(x / cell - 0.5, 0, nx - 1.001), gy = clamp(y / cell - 0.5, 0, ny - 1.001);
+    const ix = Math.floor(gx), iy = Math.floor(gy), fx = gx - ix, fy = gy - iy;
+    const i = iy * nx + ix;
+    return (1 - fx) * (1 - fy) * arr[i] + fx * (1 - fy) * arr[i + 1] + (1 - fx) * fy * arr[i + nx] + fx * fy * arr[i + nx + 1];
+  }
+
+  /** Ice at a point: {ct, hEq, ridged, sail, pressure, floe(code), regime(idx), fast, u, v, conc}. */
+  function sample(x, y) {
+    const i = world.index(clamp(x, 0, world.width - 1e-6), clamp(y, 0, world.height - 1e-6));
+    return {
+      ct: bil(ct, x, y), hEq: bil(hEq, x, y), ridged: bil(ridged, x, y), sail: bil(sail, x, y),
+      pressure: pressure[i], floe: FORM_CODES[floe[i]].code, regime: regime[i], fast: Boolean(fast[i]),
+      u: bil(u, x, y), v: bil(v, x, y), div: div[i], conc: concAt(x, y)
+    };
+  }
+
+  function velocityAt(x, y) { return { u: bil(u, x, y), v: bil(v, x, y) }; }
+
+  /** Area-weighted statistics per regime (for the automatic Egg Codes). */
+  function regimeStats() {
+    const R = regimes.length;
+    const acc = regimes.map(r => ({
+      idx: r.idx, id: r.id, name: r.name, fast: Boolean(r.fast), n: 0, conc: new Float64Array(NT),
+      formW: ICE_TYPES.map(() => ({})), sx: 0, sy: 0, ridged: 0, sail: 0, pressureMax: 0, pressureN: 0
+    }));
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+      const i = iy * nx + ix;
+      const r = regime[i];
+      if (land[i] || r >= R) continue;
+      const a = acc[r];
+      a.n++;
+      a.sx += (ix + 0.5) * cell; a.sy += (iy + 0.5) * cell;
+      const fcode = FORM_CODES[floe[i]].code;
+      for (let k = 0; k < NT; k++) {
+        const c = conc[i * NT + k];
+        if (!c) continue;
+        a.conc[k] += c;
+        // New ice is never given a floe size; grey ice in leads forms cakes.
+        const f = k === TYPE_INDEX.new ? "X" : (fast[i] ? "8" : fcode === "X" && k <= TYPE_INDEX.gw ? "2" : fcode);
+        a.formW[k][f] = (a.formW[k][f] ?? 0) + c;
+      }
+      a.ridged += ridged[i]; a.sail += sail[i];
+      if (pressure[i] > 0) { a.pressureN++; a.pressureMax = Math.max(a.pressureMax, pressure[i]); }
+    }
+    return acc.filter(a => a.n > 0).map(a => {
+      const forms = {};
+      ICE_TYPES.forEach((t, k) => {
+        let best = null, bw = 0;
+        for (const [f, w] of Object.entries(a.formW[k])) if (w > bw) { bw = w; best = f; }
+        if (best !== null) forms[t.key] = best;
+      });
+      return {
+        idx: a.idx, id: a.id, name: a.name, fast: a.fast, cells: a.n, areaNm2: a.n * cell * cell,
+        cx: a.sx / a.n, cy: a.sy / a.n, conc: Array.from(a.conc, c => c / a.n), forms,
+        ridged: a.ridged / a.n, sail: a.sail / a.n, pressureMax: a.pressureMax, pressureFrac: a.pressureN / a.n
+      };
+    });
+  }
+
+  /**
+   * Ice chart update: a tongue of `typeKey` ice at `conc` tenths drifts in. `poly` in current coordinates.
+   * The material at the origin of each covered cell is replaced (so it then drifts with the pack).
+   */
+  function applyIntrusion(poly, typeKey, concT, form = "5", ridgedT = 3, sailM = 1.6, regimeIdx = null) {
+    const k = TYPE_INDEX[typeKey];
+    if (k === undefined) throw new RangeError(`Unknown ice type ${typeKey}`);
+    let n = 0;
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+      const i = iy * nx + ix;
+      if (solid[i]) continue;
+      const x = (ix + 0.5) * cell, y = (iy + 0.5) * cell;
+      if (!pointInPolygon(x, y, poly)) continue;
+      const edge = 0.6 + 0.4 * fbm(x * 2, y * 2, 3301, 2);
+      let j;
+      if (ox[i] > NO_ORIGIN / 2) j = nearestIdx(ox[i], oy[i]);
+      else { j = i; ox[i] = x; oy[i] = y; lnJ[i] = 0; }
+      const o = j * NT;
+      let old = 0;
+      for (let q = 0; q < NT; q++) old += c0[o + q];
+      const add = Math.min(concT * edge, 10);
+      const keep = Math.max(0, Math.min(old, 10 - add));
+      const s = old > 0 ? keep / old : 0;
+      for (let q = 0; q < NT; q++) c0[o + q] *= s;
+      c0[o + k] += add;
+      floe0[j] = FORM_INDEX[form];
+      ridge0[j] = Math.max(ridge0[j], ridgedT);
+      sail0[j] = Math.max(sail0[j], sailM);
+      if (regimeIdx !== null) { regime0[j] = regimeIdx; regime[i] = regimeIdx; }
+      if (lnJ[i] < 0) lnJ[i] = 0;
+      n++;
+    }
+    derive();
+    field.version++;
+    return n;
+  }
+
+  reset();
+  return field;
+}
+
+function smoothstep(a, b, x) {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** In-place 8-connected chamfer distance transform (values 0 = source, large = unknown). */
+export function chamfer(d, nx, ny, cell) {
+  const a = cell, b = cell * Math.SQRT2;
+  for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+    const i = iy * nx + ix;
+    let v = d[i];
+    if (ix > 0) v = Math.min(v, d[i - 1] + a);
+    if (iy > 0) {
+      v = Math.min(v, d[i - nx] + a);
+      if (ix > 0) v = Math.min(v, d[i - nx - 1] + b);
+      if (ix < nx - 1) v = Math.min(v, d[i - nx + 1] + b);
+    }
+    d[i] = v;
+  }
+  for (let iy = ny - 1; iy >= 0; iy--) for (let ix = nx - 1; ix >= 0; ix--) {
+    const i = iy * nx + ix;
+    let v = d[i];
+    if (ix < nx - 1) v = Math.min(v, d[i + 1] + a);
+    if (iy < ny - 1) {
+      v = Math.min(v, d[i + nx] + a);
+      if (ix < nx - 1) v = Math.min(v, d[i + nx + 1] + b);
+      if (ix > 0) v = Math.min(v, d[i + nx - 1] + b);
+    }
+    d[i] = v;
+  }
+  for (let i = 0; i < d.length; i++) if (d[i] > 1e8) d[i] = 50;
+}

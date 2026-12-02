@@ -1,0 +1,379 @@
+[
+ {
+  "no": 1,
+  "tsim_s": 480,
+  "tsim": "0608",
+  "triggers": [
+   {
+    "type": "growler",
+    "ahead_nm": 2.0
+   },
+   {
+    "type": "visibility",
+    "to_nm": 0.3
+   },
+   {
+    "type": "sea_state",
+    "to": 6
+   }
+  ],
+  "text": "Fog bank and swell at the ice edge hide an unreported growler 2 nm ahead"
+ },
+ {
+  "no": 2,
+  "tsim_s": 600,
+  "tsim": "0610",
+  "triggers": [
+   {
+    "type": "sea_state",
+    "to": 7
+   }
+  ],
+  "text": "Swell runs into the marginal ice zone: sea state rises to 7 (sea clutter)"
+ },
+ {
+  "no": 3,
+  "tsim_s": 900,
+  "tsim": "0615",
+  "triggers": [
+   {
+    "type": "visibility",
+    "to_nm": 0.4
+   },
+   {
+    "type": "sea_state",
+    "to": 6
+   }
+  ],
+  "text": "Fog (visibility 0.4 nm) and sea state 6 at the ice edge"
+ },
+ {
+  "no": 4,
+  "tsim_s": 1200,
+  "tsim": "0620",
+  "triggers": [
+   {
+    "type": "air_temp",
+    "to_c": -20
+   }
+  ],
+  "text": "Air temperature falls to −20 °C in open water: spray icing, new ice in leads"
+ },
+ {
+  "no": 5,
+  "tsim_s": 1800,
+  "tsim": "0630",
+  "triggers": [
+   {
+    "type": "visibility",
+    "to_nm": 0.8,
+    "snow_mmh": 4
+   }
+  ],
+  "text": "Heavy snow 4 mm/h, visibility 0.8 nm (X-band attenuation)"
+ },
+ {
+  "no": 6,
+  "tsim_s": 2700,
+  "tsim": "0645",
+  "triggers": [
+   {
+    "type": "growler",
+    "ahead_nm": 1.5
+   }
+  ],
+  "text": "Unreported growler 1.5 nm ahead on the track"
+ },
+ {
+  "no": 7,
+  "tsim_s": 3600,
+  "tsim": "0700",
+  "triggers": [
+   {
+    "type": "calving",
+    "source": "glacier",
+    "size": "large",
+    "growlers": 8
+   }
+  ],
+  "text": "Kvitbreen glacier calves a large berg with 8 growlers / bergy bits"
+ },
+ {
+  "no": 8,
+  "tsim_s": 4500,
+  "tsim": "0715",
+  "triggers": [
+   {
+    "type": "ice_intrusion",
+    "ice": "hmy",
+    "conc": 7,
+    "ahead_nm": 3
+   }
+  ],
+  "text": "Ice chart update: heavy multi-year ice tongue 7/10 three miles ahead"
+ },
+ {
+  "no": 9,
+  "tsim_s": 4800,
+  "tsim": "0720",
+  "triggers": [
+   {
+    "type": "heading_fault",
+    "source": "gyro",
+    "err_deg": 4
+   }
+  ],
+  "text": "Gyro compass loses its speed/latitude correction (+4° error) near 80° N"
+ },
+ {
+  "no": 10,
+  "tsim_s": 5400,
+  "tsim": "0730",
+  "triggers": [
+   {
+    "type": "antenna_icing",
+    "loss_db": 8,
+    "heater": "failed"
+   }
+  ],
+  "text": "Radar antennas ice up, anti-icing heater failed (loss 8 dB)"
+ },
+ {
+  "no": 11,
+  "tsim_s": 5400,
+  "tsim": "0730",
+  "triggers": [
+   {
+    "type": "antenna_icing",
+    "loss_db": 8,
+    "heater": "ok"
+   }
+  ],
+  "text": "Radar antennas ice up, anti-icing heater working"
+ },
+ {
+  "no": 12,
+  "tsim_s": 6000,
+  "tsim": "0740",
+  "triggers": [
+   {
+    "type": "antenna_icing",
+    "loss_db": 10,
+    "heater": "failed"
+   },
+   {
+    "type": "visibility",
+    "to_nm": 0.3
+   }
+  ],
+  "text": "Antenna icing 10 dB with heater failure, then fog 0.3 nm"
+ },
+ {
+  "no": 13,
+  "tsim_s": 6600,
+  "tsim": "0750",
+  "triggers": [
+   {
+    "type": "calving",
+    "source": "nearest_berg",
+    "growlers": 8
+   }
+  ],
+  "text": "Medium berg near the route breaks up: 8 unreported pieces"
+ },
+ {
+  "no": 14,
+  "tsim_s": 7200,
+  "tsim": "0800",
+  "triggers": [
+   {
+    "type": "wind",
+    "to_kn": 30,
+    "dir": 170
+   }
+  ],
+  "text": "Southerly gale 30 kn drives the pack onto the fast ice (pressure)"
+ },
+ {
+  "no": 15,
+  "tsim_s": 7200,
+  "tsim": "0800",
+  "triggers": [
+   {
+    "type": "wind",
+    "to_kn": 30,
+    "dir": 220
+   }
+  ],
+  "text": "South-westerly gale 30 kn"
+ },
+ {
+  "no": 16,
+  "tsim_s": 7200,
+  "tsim": "0800",
+  "triggers": [
+   {
+    "type": "air_temp",
+    "to_c": -32
+   }
+  ],
+  "text": "Air temperature falls to −32 °C (below the Polar Service Temperature)"
+ },
+ {
+  "no": 17,
+  "tsim_s": 7800,
+  "tsim": "0810",
+  "triggers": [
+   {
+    "type": "ice_decay",
+    "confirmed": "yes"
+   }
+  ],
+  "text": "Ice navigator confirms decayed ice: POLARIS Table 1.4"
+ },
+ {
+  "no": 18,
+  "tsim_s": 8400,
+  "tsim": "0820",
+  "triggers": [
+   {
+    "type": "heading_fault",
+    "source": "gnss_compass"
+   }
+  ],
+  "text": "GNSS compass fails north of 80° N"
+ },
+ {
+  "no": 19,
+  "tsim_s": 8400,
+  "tsim": "0820",
+  "triggers": [
+   {
+    "type": "ice_intrusion",
+    "ice": "lmy",
+    "conc": 5,
+    "ahead_nm": 2.5
+   },
+   {
+    "type": "visibility",
+    "to_nm": 0.5
+   }
+  ],
+  "text": "Light multi-year ice tongue 5/10 ahead in fog (types not confirmed)"
+ },
+ {
+  "no": 20,
+  "tsim_s": 9000,
+  "tsim": "0830",
+  "triggers": [
+   {
+    "type": "wind",
+    "to_kn": 25,
+    "dir": 30
+   }
+  ],
+  "text": "North-easterly 25 kn: the flaw lead opens"
+ },
+ {
+  "no": 21,
+  "tsim_s": 9900,
+  "tsim": "0845",
+  "triggers": [
+   {
+    "type": "ice_intrusion",
+    "ice": "sy",
+    "conc": 6,
+    "ahead_nm": 2.5
+   }
+  ],
+  "text": "Second-year ice tongue 6/10 ahead"
+ },
+ {
+  "no": 22,
+  "tsim_s": 10800,
+  "tsim": "0900",
+  "triggers": [
+   {
+    "type": "ice_intrusion",
+    "ice": "hmy",
+    "conc": 9,
+    "ahead_nm": 2.5,
+    "length_nm": 12,
+    "width_nm": 1.5
+   }
+  ],
+  "text": "Wide heavy multi-year ice band 9/10 across the route (12 nm)"
+ },
+ {
+  "no": 23,
+  "tsim_s": 0,
+  "tsim": "0600",
+  "triggers": [],
+  "ship": {
+   "ice_class": "IA"
+  },
+  "text": "Ship with Finnish-Swedish ice class IA instead of PC5 (no trigger)"
+ },
+ {
+  "no": 24,
+  "tsim_s": 0,
+  "tsim": "0600",
+  "triggers": [],
+  "ship": {
+   "ice_class": "PC7"
+  },
+  "text": "Ship with ice class PC7 instead of PC5 (no trigger)"
+ },
+ {
+  "no": 25,
+  "tsim_s": 3600,
+  "tsim": "0700",
+  "triggers": [
+   {
+    "type": "ice_decay",
+    "confirmed": "yes"
+   }
+  ],
+  "ship": {
+   "ice_class": "PC7"
+  },
+  "text": "PC7 ship, decayed ice confirmed at 0700 (Table 1.4)"
+ },
+ {
+  "no": 26,
+  "tsim_s": 7200,
+  "tsim": "0800",
+  "triggers": [
+   {
+    "type": "wind",
+    "to_kn": 35,
+    "dir": 160
+   },
+   {
+    "type": "visibility",
+    "to_nm": 0.5
+   }
+  ],
+  "ship": {
+   "ice_class": "PC3"
+  },
+  "text": "PC3 ship: southerly storm 35 kn with fog"
+ },
+ {
+  "no": 27,
+  "tsim_s": 5400,
+  "tsim": "0730",
+  "triggers": [
+   {
+    "type": "heading_fault",
+    "source": "gnss_compass"
+   },
+   {
+    "type": "heading_fault",
+    "source": "gyro",
+    "err_deg": 6
+   }
+  ],
+  "text": "GNSS compass fails, then the gyro loses its correction (+6°): radar picture rotated against the chart"
+ }
+]
