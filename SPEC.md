@@ -87,7 +87,10 @@ Egg object: `{ct, ctText "9+", iceFree, openWater, fast, stages:[{code "1.", lab
 | R15 | Arrival within 0.3 nm of WP Last |
 
 ## 5. Views
-`view3d.mjs`: `createView3D(canvas, {world, ice, chart})` → `{render(state), resize(), setCamera(mode), dispose()}`.
+`view3d.mjs`: `createView3D(canvas, {world, ice, chart})` → `{render(state), resize(), setCamera(mode), setViewShift(ndc), dispose()}`
+(`setViewShift` = vertical lens shift; the UI lifts the picture by 0.34 NDC while the bridge console covers the lower third).
+Bridge console (UI): in the 3D tab with the bridge camera, a second radar view and the chart renderer draw into the console
+monitors (`#mini-radar`, `#mini-ecdis`); clicking a monitor selects the chart (following the ship) or radar tab.
 `radarview.mjs`: `createRadarView(canvas, {world, ice, chart})` → `{render(state, nowMs), resize(), setRange(nm),
 setBand('auto'|'X'|'S'), setOrientation('north'|'head'), setGain(0..1), setSea(0..1), setRain(0..1), setIceMode(bool|null), dispose()}`.
 Both read `sim.world` / `sim.ice` / `sim.state` only (never mutate) and draw only while visible.

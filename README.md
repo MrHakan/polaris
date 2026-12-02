@@ -33,6 +33,10 @@ What it does:
   - Elevated-risk ice is avoided where the detour costs ≤ 25 % more time (POLARIS 1.4.5). Otherwise the ship crosses it at the Table 1.2 speed.
   - When no route exists, the ship HOLDs, the Master and SCC are informed, and icebreaker assistance is requested.
 - **3D view** (hand-written WebGL). Floes drift with the ice, with ridges, leads and fast ice. Icebergs show their underwater part. Terrain and glacier, fog, snow, and chase / bridge / orbit / top cameras.
+- **Bridge console** (3D → Bridge camera). You look out through the wheelhouse windows over a console with a live **ECDIS** (ice chart, own ship centred, ±3 nm), a conning display and the live **ice radar**.
+  - Click (or Enter on) the ECDIS monitor to open the ice chart locked on the own ship.
+  - Click the radar monitor to open the radar with the same settings.
+  - **← Bridge** in the view bar returns to the bridge.
 
 ## Run
 
@@ -44,7 +48,8 @@ node run_all.mjs                                  # all scenario rows -> out/all
 node run_all.mjs 8 14                             # selected rows only
 ```
 
-URL parameters: `?sc=8&t=9000&tab=chart|3d|radar&mode=chart|ct|sod|rio|natural`.
+URL parameters: `?sc=8&t=9000&tab=chart|3d|radar&cam=chase|bridge|orbit|top&mode=chart|ct|sod|rio|natural`
+(e.g. `?tab=3d&cam=bridge` opens on the bridge).
 
 ## Files
 

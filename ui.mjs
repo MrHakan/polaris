@@ -40,6 +40,8 @@ const dom = {
   canvas: $('map-canvas'), zoomIn: $('btn-zoom-in'), zoomOut: $('btn-zoom-out'), fit: $('btn-fit'), follow: $('chk-follow'),
   iceMode: $('ice-mode'), info: $('map-info'), busy: $('busy'), busyText: $('busy-text'),
   c3d: $('canvas-3d'), msg3d: $('msg-3d'), cradar: $('canvas-radar'), msgRadar: $('msg-radar'),
+  bridge: $('bridge'), monEcdis: $('mon-ecdis'), monRadar: $('mon-radar'), miniEcdis: $('mini-ecdis'), miniRadar: $('mini-radar'),
+  conning: $('conning'), toBridge: $('btn-to-bridge'),
 };
 
 const app = {
@@ -50,6 +52,7 @@ const app = {
   mode: 'chart', tab: 'chart', iceVersionDrawn: -1, modeDrawn: '', rioKeyDrawn: '',
   static: null, iceImg: null, pressImg: null, mouse: null,
   view3d: null, radarView: null, cam: 'chase',
+  bridgeRadar: null, bridgeEcdisT: 0, bridgeConT: 0, fromBridge: false,
   prerunToken: 0,
 };
 
@@ -77,7 +80,8 @@ function buildSim() {
   app.dirtyMap = app.dirtyPanel = true;
   app.view3d?.dispose?.(); app.view3d = null;
   app.radarView?.dispose?.(); app.radarView = null;
-  if (app.tab !== 'chart') ensureTabView(app.tab);
+  app.bridgeRadar?.dispose?.(); app.bridgeRadar = null;
+  if (app.tab !== 'chart') ensureTabView(app.tab).then(updateBridge);
 }
 
 function loadScenario(sc, { keepClass = false } = {}) {
@@ -193,7 +197,10 @@ function frame(now) {
     if (app.follow) centerOnShip();
   }
   if (app.tab === 'chart' && app.dirtyMap) { app.dirtyMap = false; renderMap(); }
-  else if (app.tab === '3d' && app.view3d && app.state) { try { app.view3d.render(app.state); } catch (e) { tabError('3d', e); } }
+  else if (app.tab === '3d' && app.view3d && app.state) {
+    try { app.view3d.render(app.state); } catch (e) { tabError('3d', e); }
+    if (bridgeActive()) renderBridge(now);
+  }
   else if (app.tab === 'radar' && app.radarView && app.state) { try { app.radarView.render(app.state, now); } catch (e) { tabError('radar', e); } }
   requestAnimationFrame(frame);
 }
@@ -389,14 +396,17 @@ function naturalColor(ice, i, x, y) {
 // ============================================================================
 // Map view transform
 // ============================================================================
-function canvasSize() { return { W: dom.canvas.clientWidth, H: dom.canvas.clientHeight }; }
+// Render target: the main chart canvas, or (while drawing it) the bridge-console ECDIS monitor.
+const MAIN_RT = { get view() { return app.view; }, get W() { return dom.canvas.clientWidth; }, get H() { return dom.canvas.clientHeight; }, mini: false };
+let RT = MAIN_RT;
+function canvasSize() { return { W: RT.W, H: RT.H }; }
 function toScreen(x, y) {
-  const { W, H } = canvasSize();
-  return [W / 2 + (x - app.view.cx) * app.view.scale, H / 2 - (y - app.view.cy) * app.view.scale];
+  const v = RT.view;
+  return [RT.W / 2 + (x - v.cx) * v.scale, RT.H / 2 - (y - v.cy) * v.scale];
 }
 function toWorld(sx, sy) {
-  const { W, H } = canvasSize();
-  return [app.view.cx + (sx - W / 2) / app.view.scale, app.view.cy - (sy - H / 2) / app.view.scale];
+  const v = RT.view;
+  return [v.cx + (sx - RT.W / 2) / v.scale, v.cy - (sy - RT.H / 2) / v.scale];
 }
 function fitView() {
   const w = app.sim.world;
@@ -495,25 +505,33 @@ function updateInfo() {
 // Map rendering
 // ============================================================================
 function renderMap() {
+  renderMapTo({ canvas: dom.canvas, view: app.view, W: dom.canvas.clientWidth, H: dom.canvas.clientHeight, dpr: app.dpr, mini: false });
+}
+
+function renderMapTo(target) {
   const s = app.state;
   if (!s || !app.static) return;
-  const ctx = dom.canvas.getContext('2d');
-  const { W, H } = canvasSize();
-  const dpr = app.dpr;
+  RT = target;
+  try { drawChart(target, s); } finally { RT = MAIN_RT; }
+}
+
+function drawChart(target, s) {
+  const ctx = target.canvas.getContext('2d');
+  const { W, H, dpr, mini } = target;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--map-bg') || '#b9d3e6';
+  ctx.fillStyle = mini ? '#9fc0d8' : (getComputedStyle(document.documentElement).getPropertyValue('--map-bg') || '#b9d3e6');
   ctx.fillRect(0, 0, W, H);
   const w = app.sim.world;
   const [x0, y0] = toScreen(0, w.height);
-  const sw = w.width * app.view.scale, sh = w.height * app.view.scale;
+  const sw = w.width * RT.view.scale, sh = w.height * RT.view.scale;
 
   const stale = s.iceVersion !== app.iceVersionDrawn || (app.mode === 'rio' && s.rioKey !== app.rioKeyDrawn);
-  // While playing fast, rebuild the ice image at most every 400 ms (the natural floe texture is the costly one).
+  // While playing fast, rebuild the ice image at most every 250 ms (600 ms for the costly natural floe texture).
   const now = performance.now();
   if (app.mode !== app.modeDrawn || !app.iceImg || (stale && (!app.playing || now - (app.lastIceBuild ?? 0) > (app.mode === 'natural' ? 600 : 250)))) {
     buildIceImage();
     app.lastIceBuild = now;
-  } else if (stale) app.dirtyMap = true;
+  } else if (stale && !mini) app.dirtyMap = true;
 
   ctx.imageSmoothingEnabled = false;
   ctx.drawImage(app.static.depth, x0, y0, sw, sh);
@@ -527,15 +545,36 @@ function renderMap() {
 
   if (app.layers.depth) drawContours(ctx);
   if (app.layers.regimes) drawRegimeBoundaries(ctx);
-  if (app.layers.grid) drawGrid(ctx, W, H);
-  if (app.layers.drift) drawDrift(ctx);
+  if (app.layers.grid && !mini) drawGrid(ctx, W, H);
+  if (app.layers.drift && !mini) drawDrift(ctx);
   if (s.intrusionPoly) drawPoly(ctx, s.intrusionPoly, '#7c4a1e', [6, 4], 1.6);
   if (app.layers.route) drawRoute(ctx);
   if (app.layers.bergs) drawBergs(ctx);
   if (app.layers.arpa) drawArpa(ctx);
   drawTrackAndShip(ctx);
-  if (app.layers.eggs) drawEggs(ctx);
-  drawHud(ctx, W, H);
+  if (mini) drawMiniHud(ctx, W, H, s);
+  else {
+    if (app.layers.eggs) drawEggs(ctx);
+    drawHud(ctx, W, H);
+  }
+}
+
+/** Compact ECDIS read-outs for the bridge-console monitor. */
+function drawMiniHud(ctx, W, H, s) {
+  const p = s.polaris;
+  ctx.fillStyle = 'rgba(8, 18, 30, .78)';
+  ctx.fillRect(0, 0, W, 18);
+  ctx.fillRect(0, H - 18, W, 18);
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.fillStyle = '#cfe8f5';
+  ctx.fillText(`ECDIS  N-UP  ${RT.rangeNm} NM  ${s.clock}`, 6, 12);
+  ctx.fillText(`HDG ${deg3(s.ship.hdg)}°  STW ${s.ship.stw.toFixed(1)} kn  ${s.status}`, 6, H - 5);
+  const txt = `RIO ${p.rio.toFixed(1)} ${p.level}`;
+  const tw = ctx.measureText(txt).width;
+  ctx.fillStyle = LEVEL_COLOR[p.level];
+  ctx.fillRect(W - tw - 12, H - 17, tw + 10, 16);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(txt, W - tw - 7, H - 5);
 }
 
 function drawContours(ctx) {
@@ -543,7 +582,7 @@ function drawContours(ctx) {
   const sd = app.sim.safetyDepthM;
   for (const [L, segs] of Object.entries(c)) {
     const safety = Number(L) === sd;
-    if (!safety && app.view.scale < 14) continue;
+    if (!safety && RT.view.scale < 14) continue;
     ctx.beginPath();
     for (const [ax, ay, bx, by] of segs) {
       const [sx, sy] = toScreen(ax, ay), [ex, ey] = toScreen(bx, by);
@@ -687,11 +726,11 @@ function drawBergs(ctx) {
     if (!b.known && !app.layers.truth) continue;
     const [sx, sy] = toScreen(b.x, b.y);
     const big = !['growler', 'bergy_bit'].includes(b.size);
-    const lenPx = (b.len / 1852) * app.view.scale;
+    const lenPx = (b.len / 1852) * RT.view.scale;
     const r = big ? Math.max(5, lenPx / 2) : b.size === 'bergy_bit' ? 3.5 : 2.5;
     const col = !b.known ? '#868e96' : b.hit ? '#495057' : '#c2255c';
     if (b.known && !b.hit) {
-      const so = (b.standoffNm + b.len / 2 / 1852) * app.view.scale;
+      const so = (b.standoffNm + b.len / 2 / 1852) * RT.view.scale;
       ctx.beginPath(); ctx.arc(sx, sy, so, 0, 2 * Math.PI);
       ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(194, 37, 92, .7)'; ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]);
     }
@@ -704,7 +743,7 @@ function drawBergs(ctx) {
     if (!b.known) ctx.setLineDash([2, 2]);
     ctx.stroke(); ctx.setLineDash([]);
     if (b.grounded && big) { ctx.fillStyle = col; ctx.fillRect(sx - 1.5, sy - 1.5, 3, 3); }
-    if (app.view.scale > 18 || big) {
+    if (RT.view.scale > 18 || big) {
       ctx.font = '10px system-ui, sans-serif';
       halo(ctx, `${b.id}${b.grounded ? ' (gr)' : ''}`, sx + r + 2, sy - 2, col);
     }
@@ -745,7 +784,7 @@ function drawTrackAndShip(ctx) {
   ctx.strokeStyle = '#212529'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 3]);
   ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(vx, vy); ctx.stroke(); ctx.setLineDash([]);
   // Hull to scale (min 18 px).
-  const L = Math.max(18, sh.loaNm * app.view.scale), B = Math.max(6, sh.beamNm * app.view.scale);
+  const L = Math.max(18, sh.loaNm * RT.view.scale), B = Math.max(6, sh.beamNm * RT.view.scale);
   ctx.save();
   ctx.translate(sx, sy); ctx.rotate(sh.hdg * Math.PI / 180);
   ctx.beginPath();
@@ -758,8 +797,8 @@ function drawTrackAndShip(ctx) {
 /** WMO Egg symbol at each regime label point (scaled with zoom). */
 function drawEggs(ctx) {
   const s = app.state;
-  const k = clamp(app.view.scale / 30, 0.55, 1.2);
-  if (app.view.scale < 9) return;
+  const k = clamp(RT.view.scale / 30, 0.55, 1.2);
+  if (RT.view.scale < 9) return;
   for (const r of s.regimes) {
     if (r.areaNm2 < 3) continue;
     const [sx, sy] = toScreen(r.labelX, r.labelY);
@@ -817,8 +856,8 @@ function drawHud(ctx, W, H) {
   const s = app.state;
   // Scale bar.
   const nmOpts = [0.25, 0.5, 1, 2, 5, 10];
-  const nm = nmOpts.find(v => v * app.view.scale > 70) ?? 10;
-  const len = nm * app.view.scale;
+  const nm = nmOpts.find(v => v * RT.view.scale > 70) ?? 10;
+  const len = nm * RT.view.scale;
   ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.fillRect(W - len - 24, H - 30, len + 16, 22);
   ctx.strokeStyle = '#111'; ctx.lineWidth = 2;
   ctx.beginPath(); ctx.moveTo(W - len - 16, H - 14); ctx.lineTo(W - 16, H - 14); ctx.stroke();
@@ -1012,20 +1051,25 @@ function selectTab(tab) {
   app.tab = tab;
   for (const [k, b] of Object.entries(dom.tabs)) b.setAttribute('aria-selected', String(k === tab));
   for (const [k, p] of Object.entries(dom.panels)) p.hidden = k !== tab;
+  if (tab === '3d') { /* bridge console shown once the 3D view exists */ } else dom.bridge.hidden = true;
+  dom.toBridge.hidden = !(app.fromBridge && tab !== '3d');
   requestAnimationFrame(() => {
     if (tab === 'chart') { resizeCanvas(); app.dirtyMap = true; }
-    else ensureTabView(tab).then(() => { (tab === '3d' ? app.view3d : app.radarView)?.resize?.(); });
+    else ensureTabView(tab).then(() => { (tab === '3d' ? app.view3d : app.radarView)?.resize?.(); updateBridge(); });
   });
 }
 
 const radarCfg = { range: 6, band: 'auto', orient: 'north', ice: 'auto', gain: 0.7, sea: 0.3, rain: 0.2 };
 const RANGES = [0.75, 1.5, 3, 6, 12, 24];
-function applyRadarSettings() {
-  const rv = app.radarView;
+function applyRadarSettingsTo(rv) {
   if (!rv) return;
   rv.setRange(radarCfg.range); rv.setBand(radarCfg.band); rv.setOrientation(radarCfg.orient);
   rv.setGain(radarCfg.gain); rv.setSea(radarCfg.sea); rv.setRain(radarCfg.rain);
   rv.setIceMode(radarCfg.ice === 'auto' ? null : radarCfg.ice === 'on');
+}
+function applyRadarSettings() {
+  applyRadarSettingsTo(app.radarView);
+  applyRadarSettingsTo(app.bridgeRadar);           // the bridge monitor shows the same radar
   $('rad-range').textContent = `${radarCfg.range} nm`;
 }
 function setupRadarControls() {
@@ -1038,11 +1082,100 @@ function setupRadarControls() {
   }));
   group('band', 'band'); group('orient', 'orient'); group('icemode', 'ice');
   for (const k of ['gain', 'sea', 'rain']) $(`rad-${k}`).addEventListener('input', e => { radarCfg[k] = Number(e.target.value); applyRadarSettings(); });
-  document.querySelectorAll('[data-cam]').forEach(b => b.addEventListener('click', () => {
-    app.cam = b.dataset.cam;
-    document.querySelectorAll('[data-cam]').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
-    app.view3d?.setCamera?.(app.cam);
-  }));
+  document.querySelectorAll('[data-cam]').forEach(b => b.addEventListener('click', () => setCam(b.dataset.cam)));
+}
+
+// ============================================================================
+// Bridge console (3D bridge camera): live ECDIS + radar monitors, click to focus
+// ============================================================================
+const BRIDGE_ECDIS_RANGE_NM = 3;      // half-height of the monitor chart
+const BRIDGE_SHIFT = 0.34;            // lift the 3D picture so the horizon sits above the console
+
+const bridgeActive = () => app.tab === '3d' && app.cam === 'bridge' && !!app.view3d;
+
+function fitCanvas(c) {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const r = c.getBoundingClientRect();
+  const w = Math.max(1, Math.round(r.width * dpr)), h = Math.max(1, Math.round(r.height * dpr));
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; return true; }
+  return false;
+}
+
+async function updateBridge() {
+  const on = bridgeActive();
+  dom.bridge.hidden = !on;
+  app.view3d?.setViewShift?.(on ? BRIDGE_SHIFT : 0);
+  dom.toBridge.hidden = !(app.fromBridge && app.tab !== '3d');
+  if (!on) return;
+  fitCanvas(dom.miniEcdis);
+  fitCanvas(dom.miniRadar);
+  if (!app.bridgeRadar) {
+    try {
+      const mod = await import('./radarview.mjs');
+      if (!bridgeActive() || app.bridgeRadar) return;
+      app.bridgeRadar = mod.createRadarView(dom.miniRadar, { world: app.sim.world, ice: app.sim.ice, chart: app.chart });
+      applyRadarSettingsTo(app.bridgeRadar);
+    } catch (e) { console.error(e); }
+  }
+  app.bridgeRadar?.resize?.();
+  app.bridgeEcdisT = 0;
+}
+
+function renderBridge(now) {
+  const s = app.state;
+  if (app.bridgeRadar) { try { app.bridgeRadar.render(s, now); } catch (e) { console.error(e); app.bridgeRadar = null; } }
+  if (now - app.bridgeEcdisT > 250) {
+    app.bridgeEcdisT = now;
+    if (fitCanvas(dom.miniEcdis)) app.bridgeRadar?.resize?.();
+    const c = dom.miniEcdis, W = c.clientWidth, H = c.clientHeight;
+    if (W > 4 && H > 4) {
+      renderMapTo({
+        canvas: c, W, H, dpr: Math.min(2, window.devicePixelRatio || 1), mini: true, rangeNm: BRIDGE_ECDIS_RANGE_NM,
+        view: { cx: s.ship.x, cy: s.ship.y, scale: H / (2 * BRIDGE_ECDIS_RANGE_NM) }
+      });
+    }
+  }
+  if (now - app.bridgeConT > 200) {
+    app.bridgeConT = now;
+    const p = s.polaris, sh = s.ship;
+    dom.conning.textContent =
+      `${s.clock} UTC\n` +
+      `HDG ${deg3(sh.hdg)}°  ${s.heading.selected === 'gnss' ? 'GNSS' : 'GYRO'}\n` +
+      `COG ${deg3(sh.cog)}°  SOG ${sh.sog.toFixed(1)}\n` +
+      `STW ${sh.stw.toFixed(1)} → ${sh.vOrder.toFixed(1)} kn\n` +
+      `RIO ${p.rio.toFixed(1)} ${p.level}\n` +
+      `ICE ${s.iceOwn.egg.ctText}/10  h ${s.iceOwn.hEq.toFixed(2)} m\n` +
+      `VIS ${s.env.visNm.toFixed(1)} nm  ${s.status}`;
+    dom.conning.style.color = p.level === 'NORMAL' ? '#8fe3a8' : p.level === 'ELEVATED' ? '#ffcf7a' : '#ff9a9a';
+  }
+}
+
+function setCam(mode) {
+  app.cam = mode;
+  document.querySelectorAll('[data-cam]').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.cam === mode)));
+  app.view3d?.setCamera?.(mode);
+  updateBridge();
+}
+
+function setupBridge() {
+  dom.monEcdis.addEventListener('click', () => {
+    app.fromBridge = true;
+    app.follow = true; dom.follow.checked = true;
+    selectTab('chart');
+    requestAnimationFrame(() => {
+      app.view.scale = clamp(dom.canvas.clientHeight / (2 * BRIDGE_ECDIS_RANGE_NM), 30, 400);
+      centerOnShip();
+      dom.canvas.focus({ preventScroll: true });
+    });
+  });
+  dom.monRadar.addEventListener('click', () => {
+    app.fromBridge = true;
+    selectTab('radar');
+  });
+  dom.toBridge.addEventListener('click', () => {
+    setCam('bridge');
+    selectTab('3d');
+  });
 }
 
 // ============================================================================
@@ -1140,6 +1273,7 @@ function setupControls() {
   const onResize = () => {
     if (app.tab === 'chart') resizeCanvas();
     else { resizeTabCanvas(app.tab === '3d' ? dom.c3d : dom.cradar); (app.tab === '3d' ? app.view3d : app.radarView)?.resize?.(); }
+    if (bridgeActive()) { fitCanvas(dom.miniEcdis); fitCanvas(dom.miniRadar); app.bridgeRadar?.resize?.(); app.bridgeEcdisT = 0; }
   };
   window.addEventListener('resize', onResize);
   if ('ResizeObserver' in window) {
@@ -1147,7 +1281,7 @@ function setupControls() {
     Object.values(dom.panels).forEach(p => ro.observe(p));
   }
   document.addEventListener('keydown', e => {
-    if (e.target.closest('input, select, textarea')) return;
+    if (e.target.closest('input, select, textarea, button')) return;
     if (e.code === 'Space') { e.preventDefault(); setPlaying(!app.playing); }
   });
 }
@@ -1179,6 +1313,7 @@ async function init() {
     setupControls();
     setupMapInteractions();
     setupRadarControls();
+    setupBridge();
     setSpeed(60);
     resizeCanvas();
     const params = new URLSearchParams(location.search);
@@ -1187,6 +1322,7 @@ async function init() {
     dom.scenario.value = String(sc.no);
     loadScenario(sc);
     if (params.get('t')) scrubTo(Number(params.get('t')));
+    if (params.get('cam')) setCam(params.get('cam'));
     if (params.get('tab')) selectTab(params.get('tab'));
     if (params.get('mode')) { app.mode = params.get('mode'); dom.iceMode.value = app.mode; }
     requestAnimationFrame(frame);

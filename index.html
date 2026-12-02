@@ -81,6 +81,7 @@
           <button type="button" role="tab" class="view-tab" id="tab-chart" aria-selected="true" aria-controls="view-chart">Ice chart</button>
           <button type="button" role="tab" class="view-tab" id="tab-3d" aria-selected="false" aria-controls="view-3d">3D</button>
           <button type="button" role="tab" class="view-tab" id="tab-radar" aria-selected="false" aria-controls="view-radar">Ice radar</button>
+          <button type="button" id="btn-to-bridge" class="view-tab bridge-back" title="Back to the bridge view" hidden>⟵ Bridge</button>
           <span class="view-tabs-spacer"></span>
           <span id="hud-clock" class="hud-clock mono" aria-hidden="true">06:00:00</span>
         </div>
@@ -131,6 +132,21 @@
             <button type="button" class="btn btn-chip" data-cam="bridge" aria-pressed="false">Bridge</button>
             <button type="button" class="btn btn-chip" data-cam="orbit" aria-pressed="false">Orbit</button>
             <button type="button" class="btn btn-chip" data-cam="top" aria-pressed="false">Top</button>
+          </div>
+          <!-- Bridge console (bridge camera): live ECDIS and radar monitors, click to focus -->
+          <div id="bridge" class="bridge" hidden>
+            <div class="bridge-frame" aria-hidden="true"><span class="post post-1"></span><span class="post post-2"></span></div>
+            <div class="bridge-console" role="group" aria-label="Bridge console">
+              <button type="button" id="mon-ecdis" class="monitor monitor-left" aria-label="ECDIS: open the ice chart focused on the own ship">
+                <span class="monitor-bezel"><canvas id="mini-ecdis" class="monitor-screen"></canvas></span>
+                <span class="monitor-label">ECDIS · ice chart</span>
+              </button>
+              <div id="conning" class="conning mono" aria-label="Conning display"></div>
+              <button type="button" id="mon-radar" class="monitor monitor-right" aria-label="Radar: open the ice radar">
+                <span class="monitor-bezel"><canvas id="mini-radar" class="monitor-screen"></canvas></span>
+                <span class="monitor-label">Ice radar</span>
+              </button>
+            </div>
           </div>
           <p id="msg-3d" class="view-msg" hidden></p>
         </div>

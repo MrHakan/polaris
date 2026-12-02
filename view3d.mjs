@@ -1395,6 +1395,11 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     cam.mode = mode;
   }
 
+  // Vertical lens shift (NDC units, + = picture moves up): keeps the horizon in the visible part of the
+  // canvas when the UI covers its lower part (bridge console). The view direction itself is unchanged.
+  let viewShift = 0;
+  function setViewShift(v) { viewShift = Math.max(-0.9, Math.min(0.9, Number(v) || 0)); }
+
   function render(state) {
     if (disposed || !state) return;
     if (!gl && !lost) initGL();
@@ -1447,6 +1452,7 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     const aspect = vw / vh;
     const nearP = cam.mode === "bridge" ? 3.0 : Math.max(1.5, Math.min(60, s.dist * 0.05));
     const proj = perspective(fov, aspect, nearP, 60000);
+    if (viewShift) proj[9] = -viewShift;              // off-axis projection (lens shift)
     const view = lookAt(eye, target, [0, 1, 0]);
     const pixAng = fov / vh;
 
@@ -1481,7 +1487,10 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
       const lr = Math.hypot(...R) || 1; R = R.map(c => c / lr);
       const U = [R[1] * F[2] - R[2] * F[1], R[2] * F[0] - R[0] * F[2], R[0] * F[1] - R[1] * F[0]];
       const th = Math.tan(fov / 2), tw = th * aspect;
-      const ray = (sx, sy) => [F[0] + R[0] * sx * tw + U[0] * sy * th, F[1] + R[1] * sx * tw + U[1] * sy * th, F[2] + R[2] * sx * tw + U[2] * sy * th];
+      const ray = (sx, sy0) => {
+        const sy = sy0 - viewShift;                      // same lens shift as the projection
+        return [F[0] + R[0] * sx * tw + U[0] * sy * th, F[1] + R[1] * sx * tw + U[1] * sy * th, F[2] + R[2] * sx * tw + U[2] * sy * th];
+      };
       const rays = [ray(-1, -1), ray(1, -1), ray(1, 1), ray(-1, -1), ray(1, 1), ray(-1, 1)].flat();
       gl.bindBuffer(gl.ARRAY_BUFFER, G.sky.ray); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(rays), gl.DYNAMIC_DRAW);
       gl.enableVertexAttribArray(pr.a.aRay); gl.vertexAttribPointer(pr.a.aRay, 3, gl.FLOAT, false, 0, 0);
@@ -1729,5 +1738,5 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     near = null;
   }
 
-  return { render, resize, setCamera, dispose, get stats() { return { ...lastFrame, camera: cam.mode }; } };
+  return { render, resize, setCamera, setViewShift, dispose, get stats() { return { ...lastFrame, camera: cam.mode, viewShift }; } };
 }
