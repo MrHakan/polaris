@@ -91,6 +91,11 @@ URL parameters: `?sc=8&t=9000&tab=chart|3d|radar&cam=chase|bridge|orbit|top&mode
 ## Model (check these — `# ASSUMPTION`)
 
 - **Area**: synthetic, not a real chart. Depth grows with distance from land. There are three authored banks and no tide. Safety depth = draft 8.5 m + 1.5 m UKC.
+- **Regime transitions**: regimes are layered in chart order and each fades out over a 1.2 nm band beyond its edge (`REGIME_BLEND_NM`, per regime `blend_nm`). The edges are displaced by noise (±0.35 nm) so they are irregular, not straight polygon sides.
+  - Concentration, stages, ridging and floe size therefore change gradually, and so do the Egg Code, RIO and attainable speed.
+  - The flaw lead keeps a sharper 0.4 nm edge, and fast ice a sharp but irregular one.
+  - An old-ice tongue from an ice-chart update fades in over ≤ 0.3 nm.
+  - The chart draws the ice layers interpolated at 4 px per cell (2 px while playing) with smooth vector regime boundaries (smoothed indicator fields, marching squares).
 - **Ice**: material (Lagrangian-origin) description on a 0.2 nm grid.
   - Concentration = C₀(origin) · J, with d(ln J)/dt = −div u.
   - Above 10/10, new ice rafts first and the rest becomes ridges. Ridged tenths = initial + 6 × added equivalent thickness (m).

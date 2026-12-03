@@ -59,7 +59,7 @@
     { "id": "E", "name": "Very close pack", "form": "5", "ridged": 3.0, "sail_m": 1.4,
       "poly": [[-1, 21.2], [8, 19.5], [14, 17], [20, 14.5], [25, 12], [33, 10], [33, 27], [-1, 27]],
       "conc": { "mfy": 5.0, "tkfy": 3.0, "sy": 1.0, "new": 0.6, "hmy": 0.2 } },
-    { "id": "F", "name": "Flaw lead", "form": "X", "near": { "island": "Nordland", "min_nm": 2.0, "max_nm": 3.0 },
+    { "id": "F", "name": "Flaw lead", "form": "X", "blend_nm": 0.4, "near": { "island": "Nordland", "min_nm": 2.0, "max_nm": 3.0 },
       "conc": { "new": 1.2, "grey": 0.4 } },
     { "id": "G", "name": "Fast ice", "form": "8", "fast": true, "ridged": 1.0, "sail_m": 0.8,
       "near": { "island": "Nordland", "min_nm": 0, "max_nm": 2.0 },

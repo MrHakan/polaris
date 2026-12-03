@@ -195,13 +195,20 @@ test("old-ice tongue ahead → POLARIS-driven re-route", () => {
   assert.ok(s.log.some(l => /REROUTE/.test(l.text) && l.t >= sc.tsim_s));
 });
 
-test("onshore gale → ice pressure → no safe route → HOLD", () => {
-  const sc = scenarios.find(s => s.triggers.some(t => t.type === "wind" && t.dir === 170));
-  const { sim } = runTo(sc, sc.tsim_s);
-  let s = sim.state;
-  while (!s.arrived && s.status !== "HOLD" && s.t < 6 * 3600) s = sim.step(60);
+test("onshore wind → ice pressure: a gale is routed around, a storm forces HOLD", () => {
+  // 30 kn southerly gale: the ANS re-routes around the pressure zones.
+  const gale = scenarios.find(r => r.triggers.some(t => t.type === "wind" && t.dir === 170 && t.to_kn === 30));
+  let sim = createSim(chart, gale, { seed: 1 });
+  let s = sim.runUntil(gale.tsim_s);
+  while (!s.arrived && s.status !== "HOLD" && s.t < 8 * 3600) s = sim.step(60);
+  assert.ok(s.log.some(l => l.t >= gale.tsim_s && /REROUTE: PRESSURE|HOLD POSITION/.test(l.text)), "pressure obstruction handled");
+  // 35 kn southerly storm (PC3, fog): no safe route → HOLD; even the icebreaker cannot pass severe pressure.
+  const storm = scenarios.find(r => r.triggers.some(t => t.type === "wind" && t.to_kn === 35));
+  sim = createSim(chart, storm, { seed: 1 });
+  s = sim.runUntil(storm.tsim_s);
+  while (!s.arrived && s.status !== "HOLD" && s.t < 8 * 3600) s = sim.step(60);
   assert.equal(s.status, "HOLD");
-  assert.ok(s.log.some(l => /HOLD POSITION/.test(l.text)));
+  assert.ok(s.log.some(l => /NO SAFE ROUTE around PRESSURE/.test(l.text)));
 });
 
 test("fog + swell: safe speed limits the order; hidden growler is avoided", () => {

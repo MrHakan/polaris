@@ -15,9 +15,12 @@
 //  * Pressure index 0..3 from the current convergence rate in compact ice (≥ 9.5/10).
 
 import { ICE_TYPES, NT, TYPE_INDEX, FORM_CODES } from "./tables.mjs";
-import { fbm, clamp, DEG, pointInPolygon, LAND_SEA } from "./world.mjs";
+import { fbm, clamp, DEG, pointInPolygon, segmentDistance, LAND_SEA } from "./world.mjs";
 
 export const ICE_STEP_S = 120;            // ice dynamics time step
+export const REGIME_BLEND_NM = 1.2;       // width of the transition band between ice regimes (OWN)
+const REGIME_EDGE_NOISE_NM = 0.35;        // irregularity of regime edges
+const REGIME_FAST_NOISE_NM = 0.12;        // fast-ice edge: sharp but irregular
 const WIND_FACTOR = 0.02;                 // free drift / wind speed
 const TURN_DEG = 28;                      // drift to the right of the wind (NH)
 const FREEZE_K = 0.035;                   // 1/h/°C new-ice skim rate of sheltered open water (leads)
@@ -91,37 +94,69 @@ export function createIceField(world, chart) {
   const sail0 = new Float32Array(N);
   const fast = new Uint8Array(N);
 
+  // Signed distance (nm, + inside) of a point to a regime's area: polygon, or a distance band off an island.
+  function regimeSigned(r, x, y, i) {
+    if (r.poly) {
+      if (r.poly.length < 3) return null;
+      let d = Infinity;
+      for (let k = 0, j = r.poly.length - 1; k < r.poly.length; j = k++) {
+        d = Math.min(d, segmentDistance(x, y, r.poly[j][0], r.poly[j][1], r.poly[k][0], r.poly[k][1]));
+      }
+      return pointInPolygon(x, y, r.poly) ? d : -d;
+    }
+    if (r.near) {
+      const d = distToIsland(r.near.island)[i];
+      const lo = r.near.min_nm ?? 0, hi = r.near.max_nm;
+      return lo > 0 ? Math.min(d - lo, hi - d) : hi - d;
+    }
+    return null;
+  }
+
+  // Regimes are layered in chart order (a later regime covers earlier ones). Real ice-regime boundaries are
+  // neither straight nor sharp: each layer fades out across a transition band of REGIME_BLEND_NM beyond its
+  // (noise-displaced) edge, so concentrations, stages, ridging and floe sizes change gradually. Fast ice keeps
+  // a sharp (but irregular) edge.
   for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
     const i = iy * nx + ix;
     if (land[i] !== LAND_SEA) continue;
     const x = (ix + 0.5) * cell, y = (iy + 0.5) * cell;
-    let reg = null;
+    const conc = new Float64Array(NT);
+    let ridged = 0, sail = 0, form = "X", regIdx = 255, isFast = false, any = false;
     for (const r of regimes) {
-      if (r.poly && pointInPolygon(x, y, r.poly)) reg = r;
-      else if (r.near) {
-        const d = distToIsland(r.near.island)[i];
-        if (d >= (r.near.min_nm ?? 0) && d < r.near.max_nm) reg = r;
+      const sd = regimeSigned(r, x, y, i);
+      if (sd === null) continue;
+      const amp = r.fast ? REGIME_FAST_NOISE_NM : REGIME_EDGE_NOISE_NM;
+      const s2 = sd + amp * 2 * (fbm(x / 1.6 + r.idx * 7.31, y / 1.6 - r.idx * 3.17, 4401 + r.idx * 13, 3) - 0.5);
+      // Full cover inside, fading out over the band *outside* the edge: an upper regime overlaps the one below
+      // instead of both fading at a shared edge (which would let the open-water background show through).
+      const a = r.fast ? (s2 > 0 ? 1 : 0) : smoothstep(-(r.blend_nm ?? REGIME_BLEND_NM), 0, s2);
+      if (a <= 0) continue;
+      any = true;
+      const spec = r.conc ?? {};
+      for (let k = 0; k < NT; k++) conc[k] *= 1 - a;
+      for (const [key, v] of Object.entries(spec)) {
+        const k = TYPE_INDEX[key];
+        if (k === undefined) throw new RangeError(`Unknown ice type ${key} in regime ${r.id}`);
+        conc[k] += v * a;
       }
+      ridged = ridged * (1 - a) + (r.ridged ?? 0) * a;
+      sail = sail * (1 - a) + (r.sail_m ?? 0) * a;
+      if (a >= 0.5) { form = r.form ?? "X"; regIdx = r.idx; isFast = Boolean(r.fast); }
     }
-    if (!reg) continue;
-    regime0[i] = reg.idx;
-    if (reg.fast) fast[i] = 1;
-    const spec = reg.conc ?? {};
+    if (!any) continue;
+    regime0[i] = regIdx;
+    if (isFast) fast[i] = 1;
     let ctSpec = 0;
-    for (const v of Object.values(spec)) ctSpec += v;
+    for (let k = 0; k < NT; k++) ctSpec += conc[k];
     // Spatial modulation of the total concentration (floe-field patchiness), weaker in compact ice.
     const n1 = fbm(x * 0.9, y * 0.9, 911, 4) - 0.5;
-    const amp = reg.fast ? 0 : ctSpec >= 9.5 ? 0.06 : 0.28;
+    const amp = isFast ? 0 : 0.28 - 0.22 * smoothstep(8.5, 9.8, ctSpec);
     const m = clamp(1 + amp * 2 * n1, 0, 10 / Math.max(ctSpec, 1e-6));
-    for (const [key, v] of Object.entries(spec)) {
-      const k = TYPE_INDEX[key];
-      if (k === undefined) throw new RangeError(`Unknown ice type ${key} in regime ${reg.id}`);
-      c0[i * NT + k] = v * m;
-    }
-    floe0[i] = FORM_INDEX[reg.form ?? "X"] ?? FORM_INDEX.X;
+    for (let k = 0; k < NT; k++) c0[i * NT + k] = conc[k] * m;
+    floe0[i] = FORM_INDEX[form] ?? FORM_INDEX.X;
     const rn = fbm(x * 1.7, y * 1.7, 1201, 3);
-    ridge0[i] = Math.max(0, (reg.ridged ?? 0) * (0.5 + rn));
-    sail0[i] = (reg.sail_m ?? 0) * (0.8 + 0.4 * rn);
+    ridge0[i] = Math.max(0, ridged * (0.5 + rn));
+    sail0[i] = sail * (0.8 + 0.4 * rn);
   }
 
   const pristine = { c0: c0.slice(), floe0: floe0.slice(), regime0: regime0.slice(), ridge0: ridge0.slice(), sail0: sail0.slice() };
@@ -510,7 +545,7 @@ export function createIceField(world, chart) {
    * Ice chart update: a tongue of `typeKey` ice at `conc` tenths drifts in. `poly` in current coordinates.
    * The material at the origin of each covered cell is replaced (so it then drifts with the pack).
    */
-  function applyIntrusion(poly, typeKey, concT, form = "5", ridgedT = 3, sailM = 1.6, regimeIdx = null) {
+  function applyIntrusion(poly, typeKey, concT, form = "5", ridgedT = 3, sailM = 1.6, regimeIdx = null, fadeNm = 0.3) {
     const k = TYPE_INDEX[typeKey];
     if (k === undefined) throw new RangeError(`Unknown ice type ${typeKey}`);
     let n = 0;
@@ -519,7 +554,11 @@ export function createIceField(world, chart) {
       if (solid[i]) continue;
       const x = (ix + 0.5) * cell, y = (iy + 0.5) * cell;
       if (!pointInPolygon(x, y, poly)) continue;
-      const edge = 0.6 + 0.4 * fbm(x * 2, y * 2, 3301, 2);
+      // The tongue fades in over `fadeNm` from its edge (no hard step), with patchy floes inside.
+      let dEdge = Infinity;
+      for (let k = 0, j = poly.length - 1; k < poly.length; j = k++) dEdge = Math.min(dEdge, segmentDistance(x, y, poly[j][0], poly[j][1], poly[k][0], poly[k][1]));
+      const fade = smoothstep(0, fadeNm, dEdge);
+      const edge = (0.85 + 0.15 * fbm(x * 2, y * 2, 3301, 2)) * fade;   // core ≈ the charted concentration
       let j;
       if (ox[i] > NO_ORIGIN / 2) j = nearestIdx(ox[i], oy[i]);
       else { j = i; ox[i] = x; oy[i] = y; lnJ[i] = 0; }
@@ -531,10 +570,12 @@ export function createIceField(world, chart) {
       const s = old > 0 ? keep / old : 0;
       for (let q = 0; q < NT; q++) c0[o + q] *= s;
       c0[o + k] += add;
-      floe0[j] = FORM_INDEX[form];
-      ridge0[j] = Math.max(ridge0[j], ridgedT);
-      sail0[j] = Math.max(sail0[j], sailM);
-      if (regimeIdx !== null) { regime0[j] = regimeIdx; regime[i] = regimeIdx; }
+      ridge0[j] = Math.max(ridge0[j], ridgedT * fade);
+      sail0[j] = Math.max(sail0[j], sailM * fade);
+      if (fade >= 0.5) {                      // the tongue's own regime and floe form where it dominates
+        floe0[j] = FORM_INDEX[form];
+        if (regimeIdx !== null) { regime0[j] = regimeIdx; regime[i] = regimeIdx; }
+      }
       if (lnJ[i] < 0) lnJ[i] = 0;
       n++;
     }

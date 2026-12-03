@@ -173,6 +173,7 @@ function setPlaying(on) {
   dom.playLabel.textContent = on ? 'Pause' : 'Play';
   dom.play.setAttribute('aria-label', on ? 'Pause simulation' : 'Play simulation');
   app.acc = 0;
+  app.dirtyMap = true;                     // paused → the chart is redrawn at full resolution
 }
 
 function setSpeed(m) {
@@ -258,101 +259,181 @@ function buildStatic() {
   app.static = { land, depth, contours: buildContours(w, [app.sim.safetyDepthM, 20, 50, 100, 200]) };
 }
 
-/** Marching squares on the depth grid → {level: [[x1,y1,x2,y2], ...]} in nm. */
+/**
+ * Marching squares over cell-centre values `get(ix, iy)` at level L → segments [x1, y1, x2, y2] (nm).
+ * A square with a non-finite corner is skipped.
+ */
+function marchingSquares(get, nx, ny, cell, L, out) {
+  const table = { 1: 'LB', 2: 'BR', 3: 'LR', 4: 'RT', 5: 'LT|BR', 6: 'BT', 7: 'LT', 8: 'TL', 9: 'TB', 10: 'TR|LB', 11: 'TR', 12: 'RL', 13: 'RB', 14: 'BL' };
+  for (let iy = 0; iy < ny - 1; iy++) for (let ix = 0; ix < nx - 1; ix++) {
+    const a = get(ix, iy), b = get(ix + 1, iy), c = get(ix + 1, iy + 1), d = get(ix, iy + 1);
+    if (!(Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c) && Number.isFinite(d))) continue;
+    const code = (a >= L ? 1 : 0) | (b >= L ? 2 : 0) | (c >= L ? 4 : 0) | (d >= L ? 8 : 0);
+    if (code === 0 || code === 15) continue;
+    const x0 = (ix + 0.5) * cell, y0 = (iy + 0.5) * cell, s = cell;
+    const t = (p, q) => (L - p) / ((q - p) || 1e-9);
+    const pts = {
+      B: [x0 + s * t(a, b), y0], R: [x0 + s, y0 + s * t(b, c)],
+      T: [x0 + s * t(d, c), y0 + s], L: [x0, y0 + s * t(a, d)]
+    };
+    for (const pair of table[code].split('|')) out.push([...pts[pair[0]], ...pts[pair[1]]]);
+  }
+  return out;
+}
+
+/** Depth contours → {level: segments} in nm (land counts as depth 0). */
 function buildContours(w, levels) {
   const out = {};
   const val = (ix, iy) => {
     const i = clamp(iy, 0, w.ny - 1) * w.nx + clamp(ix, 0, w.nx - 1);
     return w.land[i] ? 0 : w.depth[i];
   };
-  for (const L of levels) {
-    const segs = [];
-    for (let iy = 0; iy < w.ny - 1; iy++) for (let ix = 0; ix < w.nx - 1; ix++) {
-      const a = val(ix, iy), b = val(ix + 1, iy), c = val(ix + 1, iy + 1), d = val(ix, iy + 1);
-      const code = (a >= L ? 1 : 0) | (b >= L ? 2 : 0) | (c >= L ? 4 : 0) | (d >= L ? 8 : 0);
-      if (code === 0 || code === 15) continue;
-      const x0 = (ix + 0.5) * w.cell, y0 = (iy + 0.5) * w.cell, s = w.cell;
-      const lerp = (p, q) => (L - p) / ((q - p) || 1e-9);
-      const pts = {
-        B: [x0 + s * lerp(a, b), y0], R: [x0 + s, y0 + s * lerp(b, c)],
-        T: [x0 + s * lerp(d, c), y0 + s], L: [x0, y0 + s * lerp(a, d)]
-      };
-      const table = { 1: 'LB', 2: 'BR', 3: 'LR', 4: 'RT', 5: 'LT|BR', 6: 'BT', 7: 'LT', 8: 'TL', 9: 'TB', 10: 'TR|LB', 11: 'TR', 12: 'RL', 13: 'RB', 14: 'BL' };
-      for (const pair of table[code].split('|')) segs.push([...pts[pair[0]], ...pts[pair[1]]]);
-    }
-    out[L] = segs;
-  }
+  for (const L of levels) out[L] = marchingSquares(val, w.nx, w.ny, w.cell, L, []);
   return out;
+}
+
+/**
+ * Ice-regime boundaries as smooth vector lines: for each regime, its indicator field smoothed with a 3×3
+ * [1 2 1] kernel over sea cells, contoured at 0.5 (cached per ice version).
+ */
+function regimeBoundaries() {
+  const { world: w, ice } = app.sim;
+  const v = app.state.iceVersion;
+  if (app.regBounds?.v === v && app.regBounds.sim === app.sim) return app.regBounds.segs;
+  const { nx, ny, N } = w;
+  const present = new Set();
+  for (let i = 0; i < N; i++) if (!w.land[i]) present.add(ice.regime[i]);
+  const ind = new Float32Array(N), sm = new Float32Array(N), segs = [];
+  for (const r of present) {
+    for (let i = 0; i < N; i++) ind[i] = w.land[i] ? NaN : ice.regime[i] === r ? 1 : 0;
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+      const i = iy * nx + ix;
+      if (w.land[i]) { sm[i] = NaN; continue; }
+      let s = 0, n = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const xx = ix + dx, yy = iy + dy;
+        if (xx < 0 || yy < 0 || xx >= nx || yy >= ny) continue;
+        const j = yy * nx + xx;
+        if (w.land[j]) continue;
+        const k = (2 - Math.abs(dx)) * (2 - Math.abs(dy));
+        s += k * ind[j]; n += k;
+      }
+      sm[i] = s / n;
+    }
+    marchingSquares((ix, iy) => sm[iy * nx + ix], nx, ny, w.cell, 0.5, segs);
+  }
+  app.regBounds = { v, sim: app.sim, segs };
+  return segs;
 }
 
 // ============================================================================
 // Ice layer images
 // ============================================================================
-function sodColorOfCell(ice, i) {
-  // Colour of the thickest stage present with ≥ 1/10 (else the largest).
-  let best = -1, bc = 0;
-  for (let k = NT - 1; k >= 0; k--) {
-    const c = ice.conc[i * NT + k];
-    if (c >= 1) { best = k; break; }
-    if (c > bc) { bc = c; best = k; }
-  }
-  return best < 0 ? SOD_FREE : hex(ICE_TYPES[best].sod);
-}
-
 function buildIceImage() {
   const { world: w, ice } = app.sim;
   const s = app.state;
   const mode = app.mode;
-  const natural = mode === 'natural';
-  const S = natural ? 4 : 1;
-  const W = w.nx * S, H = w.ny * S;
+  // px per cell, interpolated → smooth transitions between regimes (2× while playing for speed, 4× when paused)
+  const S = app.playing ? 2 : 4;
+  app.iceImgS = S;
+  const nx = w.nx, ny = w.ny;
+  const W = nx * S, H = ny * S;
   const cv = app.iceImg?.width === W && app.iceImg?.height === H ? app.iceImg : Object.assign(document.createElement('canvas'), { width: W, height: H });
   const g = cv.getContext('2d');
   const img = g.createImageData(W, H);
-  const regimeColor = new Map((s.regimes ?? []).map(r => [r.idx, r.fast ? hex(FAST_ICE_COLOR) : hex(ctClass(r.egg.ct).color)]));
+  const data = img.data;
+  const FAST = hex(FAST_ICE_COLOR);
   const ctCols = CT_CLASSES.map(c => hex(c.color));
   const ctCol = ct => ctCols[CT_CLASSES.indexOf(ctClass(ct))];
-  for (let py = 0; py < H; py++) {
-    const gy = w.ny - (py + 0.5) / S;
-    const iy = clamp(Math.floor(gy), 0, w.ny - 1);
-    for (let px = 0; px < W; px++) {
-      const gx = (px + 0.5) / S;
-      const ix = clamp(Math.floor(gx), 0, w.nx - 1);
-      const i = iy * w.nx + ix, o = (py * W + px) * 4;
-      if (w.land[i]) { img.data[o + 3] = 0; continue; }
-      let c, a = 235;
-      const ct = ice.ct[i];
-      if (mode === 'chart') c = ice.fast[i] ? hex(FAST_ICE_COLOR) : (regimeColor.get(ice.regime[i]) ?? ctCol(ct));
-      else if (mode === 'ct') c = ice.fast[i] ? hex(FAST_ICE_COLOR) : ctCol(ct);
-      else if (mode === 'sod') c = ct < 0.5 ? SOD_FREE : sodColorOfCell(ice, i);
-      else if (mode === 'rio') {
-        const r = s.rioGrid[i];
-        const lvl = rioLevel(r, app.iceClass);
-        const base = hex(LEVEL_COLOR[lvl]);
-        const f = lvl === 'NORMAL' ? clamp(0.35 + r / 30, 0.35, 1) : clamp(0.55 + Math.abs(r) / 25, 0.55, 1);
-        c = [255 - (255 - base[0]) * f, 255 - (255 - base[1]) * f, 255 - (255 - base[2]) * f];
+  // Categorical modes: one category per cell, the pixel takes the category with the largest bilinear weight
+  // among its four neighbouring cell centres (smooth, diagonal-free boundaries instead of cell squares).
+  let cat = null, catColor = null;
+  if (mode === 'chart' || mode === 'sod') {
+    cat = new Int16Array(w.N).fill(-1);
+    catColor = new Map();
+    const regimeColor = new Map((s.regimes ?? []).map(r => [r.idx, r.fast ? FAST : hex(ctClass(r.egg.ct).color)]));
+    for (let i = 0; i < w.N; i++) {
+      if (w.land[i]) continue;
+      if (mode === 'chart') {
+        const k = ice.fast[i] ? 999 : ice.regime[i];
+        cat[i] = k;
+        if (!catColor.has(k)) catColor.set(k, k === 999 ? FAST : (regimeColor.get(k) ?? ctCol(ice.ct[i])));
       } else {
-        // Natural: floes from the material coordinates (they drift with the ice).
-        const fx = gx * w.cell, fy = gy * w.cell;
-        c = naturalColor(ice, i, fx, fy);
-        a = 255;
+        const k = ice.ct[i] < 0.5 ? 100 : sodIndexOfCell(ice, i);
+        cat[i] = k;
+        if (!catColor.has(k)) catColor.set(k, k === 100 ? SOD_FREE : hex(ICE_TYPES[k].sod));
       }
-      img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = a;
+    }
+  }
+  const ws = [0, 0, 0, 0], is = [0, 0, 0, 0];
+  for (let py = 0; py < H; py++) {
+    const gyc = ny - (py + 0.5) / S - 0.5;                 // cell-centre coordinates
+    const iy0 = clamp(Math.floor(gyc), 0, ny - 1), iy1 = Math.min(ny - 1, iy0 + 1), fy = clamp(gyc - iy0, 0, 1);
+    const iyN = clamp(Math.floor(ny - (py + 0.5) / S), 0, ny - 1);
+    for (let px = 0; px < W; px++) {
+      const gxc = (px + 0.5) / S - 0.5;
+      const ix0 = clamp(Math.floor(gxc), 0, nx - 1), ix1 = Math.min(nx - 1, ix0 + 1), fx = clamp(gxc - ix0, 0, 1);
+      const iN = iyN * nx + clamp(Math.floor((px + 0.5) / S), 0, nx - 1);
+      const o = (py * W + px) * 4;
+      if (w.land[iN]) { data[o + 3] = 0; continue; }
+      let c, a = 235;
+      if (mode === 'natural') {
+        c = naturalColor(ice, iN, (px + 0.5) / S * w.cell, (ny - (py + 0.5) / S) * w.cell);
+        a = 255;
+      } else {
+        is[0] = iy0 * nx + ix0; is[1] = iy0 * nx + ix1; is[2] = iy1 * nx + ix0; is[3] = iy1 * nx + ix1;
+        ws[0] = (1 - fx) * (1 - fy); ws[1] = fx * (1 - fy); ws[2] = (1 - fx) * fy; ws[3] = fx * fy;
+        let wsum = 0;
+        for (let q = 0; q < 4; q++) { if (w.land[is[q]]) ws[q] = 0; wsum += ws[q]; }
+        if (wsum <= 0) { ws[0] = 1; is[0] = iN; wsum = 1; ws[1] = ws[2] = ws[3] = 0; }
+        if (cat) {
+          let best = cat[is[0]], bw = -1;
+          for (let q = 0; q < 4; q++) {
+            if (!ws[q]) continue;
+            let sum = 0;
+            for (let r = 0; r < 4; r++) if (ws[r] && cat[is[r]] === cat[is[q]]) sum += ws[r];
+            if (sum > bw) { bw = sum; best = cat[is[q]]; }
+          }
+          c = catColor.get(best) ?? SOD_FREE;
+        } else if (mode === 'ct') {
+          let ct = 0, fz = 0;
+          for (let q = 0; q < 4; q++) if (ws[q]) { ct += ws[q] * ice.ct[is[q]]; fz += ws[q] * ice.fast[is[q]]; }
+          c = fz / wsum > 0.5 ? FAST : ctCol(ct / wsum);
+        } else {                                              // POLARIS RIO map
+          let r = 0, rw = 0;
+          for (let q = 0; q < 4; q++) { const v = s.rioGrid[is[q]]; if (ws[q] && Number.isFinite(v)) { r += ws[q] * v; rw += ws[q]; } }
+          r = rw ? r / rw : 0;
+          const lvl = rioLevel(r, app.iceClass);
+          const base = hex(LEVEL_COLOR[lvl]);
+          const f = lvl === 'NORMAL' ? clamp(0.35 + r / 30, 0.35, 1) : clamp(0.55 + Math.abs(r) / 25, 0.55, 1);
+          c = [255 - (255 - base[0]) * f, 255 - (255 - base[1]) * f, 255 - (255 - base[2]) * f];
+        }
+      }
+      data[o] = c[0]; data[o + 1] = c[1]; data[o + 2] = c[2]; data[o + 3] = a;
     }
   }
   g.putImageData(img, 0, 0);
   app.iceImg = cv;
-  // Pressure / ridging hatch (4 px per cell).
-  const P = 4, pw = w.nx * P, ph = w.ny * P;
+  // Pressure / ridging hatch (4 px per cell), from interpolated pressure and ridging: smooth-edged areas.
+  const P = 4, pw = nx * P, ph = ny * P;
   const pc = app.pressImg?.width === pw ? app.pressImg : Object.assign(document.createElement('canvas'), { width: pw, height: ph });
   const pg = pc.getContext('2d');
   const pim = pg.createImageData(pw, ph);
+  const bil = (arr, gx, gy) => {
+    const x0 = clamp(Math.floor(gx), 0, nx - 1), y0 = clamp(Math.floor(gy), 0, ny - 1);
+    const x1 = Math.min(nx - 1, x0 + 1), y1 = Math.min(ny - 1, y0 + 1), fx = clamp(gx - x0, 0, 1), fy = clamp(gy - y0, 0, 1);
+    return (1 - fx) * (1 - fy) * arr[y0 * nx + x0] + fx * (1 - fy) * arr[y0 * nx + x1] + (1 - fx) * fy * arr[y1 * nx + x0] + fx * fy * arr[y1 * nx + x1];
+  };
   for (let py = 0; py < ph; py++) {
-    const iy = clamp(Math.floor(w.ny - (py + 0.5) / P), 0, w.ny - 1);
+    const gyc = ny - (py + 0.5) / P - 0.5;
+    const iyN = clamp(Math.floor(ny - (py + 0.5) / P), 0, ny - 1);
     for (let px = 0; px < pw; px++) {
-      const i = iy * w.nx + Math.floor(px / P), o = (py * pw + px) * 4;
-      const p = ice.pressure[i];
-      const ridgeHeavy = ice.ridged[i] >= 4.5 && !ice.fast[i];
+      const iN = iyN * nx + Math.floor(px / P), o = (py * pw + px) * 4;
+      if (w.land[iN] || ice.fast[iN]) continue;
+      const gxc = (px + 0.5) / P - 0.5;
+      const pv = bil(ice.pressure, gxc, gyc);
+      const p = pv >= 2.5 ? 3 : pv >= 1.5 ? 2 : pv >= 0.5 ? 1 : 0;
+      const ridgeHeavy = bil(ice.ridged, gxc, gyc) >= 4.5;
       if (p > 0 && (px + py) % (8 - p * 2) < 2) { pim.data[o] = 122; pim.data[o + 1] = 31; pim.data[o + 2] = 162; pim.data[o + 3] = 120 + p * 45; }
       else if (ridgeHeavy && (px - py + 4096) % 9 === 0) { pim.data[o] = 90; pim.data[o + 1] = 60; pim.data[o + 2] = 40; pim.data[o + 3] = 110; }
     }
@@ -360,6 +441,17 @@ function buildIceImage() {
   pg.putImageData(pim, 0, 0);
   app.pressImg = pc;
   app.iceVersionDrawn = s.iceVersion; app.modeDrawn = mode; app.rioKeyDrawn = s.rioKey;
+}
+
+/** Index of the thickest stage present with ≥ 1/10 (else the largest) — the SoD colour category of a cell. */
+function sodIndexOfCell(ice, i) {
+  let best = -1, bc = 0;
+  for (let k = NT - 1; k >= 0; k--) {
+    const c = ice.conc[i * NT + k];
+    if (c >= 1) return k;
+    if (c > bc) { bc = c; best = k; }
+  }
+  return best < 0 ? 0 : best;
 }
 
 const FORM_M = { 0: 3, 1: 2, 2: 12, 3: 60, 4: 250, 5: 900, 6: 3000, 7: 9000, 8: 0, 9: 50, 10: 40 };
@@ -532,18 +624,19 @@ function drawChart(target, s) {
   const stale = s.iceVersion !== app.iceVersionDrawn || (app.mode === 'rio' && s.rioKey !== app.rioKeyDrawn);
   // While playing fast, rebuild the ice image at most every 250 ms (600 ms for the costly natural floe texture).
   const now = performance.now();
-  if (app.mode !== app.modeDrawn || !app.iceImg || (stale && (!app.playing || now - (app.lastIceBuild ?? 0) > (app.mode === 'natural' ? 600 : 250)))) {
+  const sharpen = !app.playing && app.iceImgS < 4;           // paused: rebuild at full (4×) resolution
+  if (app.mode !== app.modeDrawn || !app.iceImg || sharpen || (stale && (!app.playing || now - (app.lastIceBuild ?? 0) > (app.mode === 'natural' ? 600 : 250)))) {
     buildIceImage();
     app.lastIceBuild = now;
   } else if (stale && !mini) app.dirtyMap = true;
 
-  ctx.imageSmoothingEnabled = false;
+  ctx.imageSmoothingEnabled = true;
   ctx.drawImage(app.static.depth, x0, y0, sw, sh);
-  ctx.imageSmoothingEnabled = app.mode === 'natural' || app.mode === 'rio';
+  ctx.imageSmoothingEnabled = true;                // the ice image is 4 px per cell, interpolated
   ctx.globalAlpha = app.mode === 'natural' ? 1 : 0.82;
   ctx.drawImage(app.iceImg, x0, y0, sw, sh);
   ctx.globalAlpha = 1;
-  if (app.layers.pressure) { ctx.imageSmoothingEnabled = false; ctx.drawImage(app.pressImg, x0, y0, sw, sh); }
+  if (app.layers.pressure) ctx.drawImage(app.pressImg, x0, y0, sw, sh);
   ctx.imageSmoothingEnabled = true;
   ctx.drawImage(app.static.land, x0, y0, sw, sh);
 
@@ -600,24 +693,17 @@ function drawContours(ctx) {
 }
 
 function drawRegimeBoundaries(ctx) {
-  const { world: w, ice } = app.sim;
+  const segs = regimeBoundaries();
   ctx.beginPath();
-  for (let iy = 0; iy < w.ny; iy++) for (let ix = 0; ix < w.nx; ix++) {
-    const i = iy * w.nx + ix;
-    if (w.land[i]) continue;
-    const r = ice.regime[i];
-    if (ix + 1 < w.nx && !w.land[i + 1] && ice.regime[i + 1] !== r) {
-      const [a, b] = toScreen((ix + 1) * w.cell, iy * w.cell), [c2, d] = toScreen((ix + 1) * w.cell, (iy + 1) * w.cell);
-      ctx.moveTo(a, b); ctx.lineTo(c2, d);
-    }
-    if (iy + 1 < w.ny && !w.land[i + w.nx] && ice.regime[i + w.nx] !== r) {
-      const [a, b] = toScreen(ix * w.cell, (iy + 1) * w.cell), [c2, d] = toScreen((ix + 1) * w.cell, (iy + 1) * w.cell);
-      ctx.moveTo(a, b); ctx.lineTo(c2, d);
-    }
+  for (const [ax, ay, bx, by] of segs) {
+    const [sx, sy] = toScreen(ax, ay), [ex, ey] = toScreen(bx, by);
+    ctx.moveTo(sx, sy); ctx.lineTo(ex, ey);
   }
-  ctx.strokeStyle = 'rgba(20, 20, 20, 0.75)';
+  ctx.strokeStyle = 'rgba(20, 20, 20, 0.7)';
   ctx.lineWidth = 1.2;
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
   ctx.stroke();
+  ctx.lineCap = 'butt';
 }
 
 function drawGrid(ctx, W, H) {

@@ -381,7 +381,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
       const u = a * ex * wob, w = b * ey * wob;
       poly.push([c.x + across.x * u + along.x * w, c.y + across.y * u + along.y * w]);
     }
-    const nCells = ice.applyIntrusion(poly, tr.ice, tr.conc, "5", 3.5, 1.8, regimeH);
+    const nCells = ice.applyIntrusion(poly, tr.ice, tr.conc, "5", 3.5, 1.8, regimeH, Math.min(0.3, tr.width_nm / 4));
     S.env.iceChartT = S.t;
     S.intrusionPoly = poly;
     onIceUpdate();
