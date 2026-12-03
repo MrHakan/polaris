@@ -32,6 +32,16 @@ What it does:
   - A* detour (cost = time at the attainable speed) around POLARIS special-consideration ice, ice pressure, berg stand-off and shallows.
   - Elevated-risk ice is avoided where the detour costs ≤ 25 % more time (POLARIS 1.4.5). Otherwise the ship crosses it at the Table 1.2 speed.
   - When no route exists, the ship HOLDs, the Master and SCC are informed, and icebreaker assistance is requested.
+- **Icebreaker escort (POLARIS 1.6).** When the ANS finds no safe route or the ship is beset, it requests the icebreaker (fictional PC2 *IB Nordstjerna*, on stand-by in the area).
+  - She sails out, plans her own route with her class capability and joins the escort route ahead of the ship. She leads at the escort speed; the ship follows 0.4 nm behind in her channel and never overtakes into unbroken ice.
+  - The channel holds broken ice (45 % of the original, brash), drifts with the pack and closes with time and pressure.
+  - The escorted RIO is computed from the channel ice (POLARIS 1.6.1). The icebreaker evaluates her own RIO (1.6.2); a negative value is flagged (1.6.3).
+  - She is released at the destination or when the unescorted route has been clear for 5 min. Severe pressure stops even the icebreaker ("escort deferred").
+  - The `icebreaker` trigger makes her unavailable or changes the dispatch delay.
+- **Voyage profile**: RIO bars and attainable speed along the active route ahead (up to 25 nm), with pressure marks — the POLARIS voyage-planning view.
+- **Timeline events**: after the background pre-run, markers above the time slider show alarms, re-routes, holds, icebreaker events and arrival; click one to jump there.
+- **Report export**: *Report .md* (summary, POLARIS terms, Polar Code checks, T_sim trace, full log) and *Log .csv*.
+- **Audible alarms** (🔔 toggle): three beeps for a new ALARM, one for a new CAUTION, while playing.
 - **3D view** (hand-written WebGL). Floes drift with the ice, with ridges, leads and fast ice. Icebergs show their underwater part. Terrain and glacier, fog, snow, and chase / bridge / orbit / top cameras.
 - **Bridge console** (3D → Bridge camera). You look out through the wheelhouse windows over a console with a live **ECDIS** (ice chart, own ship centred, ±3 nm), a conning display and the live **ice radar**.
   - Click (or Enter on) the ECDIS monitor to open the ice chart locked on the own ship.
@@ -75,7 +85,7 @@ URL parameters: `?sc=8&t=9000&tab=chart|3d|radar&cam=chase|bridge|orbit|top&mode
 `wind` (ice drift, pressure, leads) · `ice_intrusion` (ice chart update: old-ice tongue ahead) ·
 `calving` (glacier calving or berg break-up) · `growler` (unreported growler ahead) · `visibility` (fog/snow) ·
 `sea_state` (swell at the ice edge) · `antenna_icing` (heater failed/ok) · `air_temp` (icing, PST, freezing) ·
-`ice_decay` (Table 1.4) · `heading_fault` (gyro / GNSS compass). A scenario can also change the ship's ice class
+`ice_decay` (Table 1.4) · `heading_fault` (gyro / GNSS compass) · `icebreaker` (support available or not, dispatch delay). A scenario can also change the ship's ice class
 (`"ship": {"ice_class": "IA"}`). The UI's ice-class selector overrides it for any row.
 
 ## Model (check these — `# ASSUMPTION`)
@@ -96,6 +106,7 @@ URL parameters: `?sc=8&t=9000&tab=chart|3d|radar&cam=chase|bridge|orbit|top&mode
 - **Safe speed**: the ship must stop (30 s reaction + crash stop 0.0038 nm/kn², shorter in ice) inside the growler warning range. That range = max(radar assured range, 0.9 × lookout range). The lookout sees a growler at 1 nm, less in swell, never beyond visibility.
 - **Radar**: calm-sea detection ranges per target size and band. Sea clutter = base + k·sea state, damped by ice. In-clutter detection probability for growlers and bergy bits is 0.12 (X) / 0.25 (S), × 2.2 in ice mode. Icing loss → range × 10^(−dB/40).
 - **PWOM stand-off**: growler 0.25, bergy bit 0.3, small 0.5, medium 0.8, large 1.0, very large 1.5 nm, + half the berg length + 0.1 nm uncertainty.
+- **Icebreaker escort**: PC2, 16 kn open water, 15 min dispatch, escort ≤ 8 kn, gap 0.4 nm. A fresh channel holds 45 % of the ice as brash and closes at 0.3 h⁻¹ + 1.5 h⁻¹ per pressure level. Only severe pressure blocks her.
 - **POLARIS level debounce**: a new level must hold for 3 rule cycles (30 s). An ice regime is an area, not a cell edge.
 
 Exact (not assumed): POLARIS Tables 1.1–1.4 (MSC.1/Circ.1519), Egg Code stage/form codes, IIP iceberg size

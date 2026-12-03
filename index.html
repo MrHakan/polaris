@@ -52,6 +52,7 @@
           <div class="slider-track-box">
             <input type="range" id="time-slider" class="time-slider" min="0" max="32400" step="10" value="0" aria-label="Simulation time">
             <div id="tsim-marker" class="tsim-marker" title="Trigger time T_sim" aria-hidden="true"><span class="tsim-marker-label">T<sub>sim</sub></span></div>
+            <div id="slider-events" class="slider-events" aria-label="Passage events (click to jump)"></div>
             <div id="slider-ticks" class="slider-ticks" aria-hidden="true"></div>
           </div>
         </div>
@@ -83,6 +84,7 @@
           <button type="button" role="tab" class="view-tab" id="tab-radar" aria-selected="false" aria-controls="view-radar">Ice radar</button>
           <button type="button" id="btn-to-bridge" class="view-tab bridge-back" title="Back to the bridge view" hidden>⟵ Bridge</button>
           <span class="view-tabs-spacer"></span>
+          <button type="button" id="btn-sound" class="view-tab sound-toggle" aria-pressed="false" title="Audible bridge alarms (while playing)">🔕 Alarms</button>
           <span id="hud-clock" class="hud-clock mono" aria-hidden="true">06:00:00</span>
         </div>
 
@@ -203,6 +205,7 @@
             <div><dt>Position</dt><dd id="val-pos" class="mono">—</dd></div>
             <div><dt>Remaining / ETA</dt><dd id="val-eta" class="mono">—</dd></div>
             <div><dt>Ship</dt><dd id="val-shipname">—</dd></div>
+            <div class="kv-wide"><dt>Icebreaker (POLARIS 1.6)</dt><dd id="val-ib">—</dd></div>
           </dl>
         </section>
 
@@ -229,6 +232,15 @@
             <div><dt>RIO from Egg (chart)</dt><dd id="val-rio-chart" class="mono">—</dd></div>
             <div><dt>Ahead (30 min) min RIO</dt><dd id="val-rio-ahead" class="mono">—</dd></div>
           </dl>
+        </section>
+
+        <section class="panel-card profile-card" aria-label="Route ahead profile">
+          <div class="card-header">
+            <h2 class="card-title">Route ahead <span class="muted">RIO &amp; speed vs nm</span></h2>
+            <span id="val-profile-tag" class="count-pill mono">—</span>
+          </div>
+          <canvas id="profile-canvas" class="profile-canvas" role="img" aria-label="POLARIS RIO and attainable speed along the active route ahead"></canvas>
+          <p class="profile-note muted">Bars: RIO of the ice along the active route (green normal · amber elevated · red special); line: attainable speed (kn); purple: ice pressure.</p>
         </section>
 
         <section class="panel-card egg-card" aria-label="Egg Code of the ice regime encountered">
@@ -300,7 +312,14 @@
         </section>
 
         <section class="panel-card log-card" aria-label="Output command log">
-          <div class="card-header"><h2 class="card-title">ANS command log</h2><span id="log-count" class="count-pill mono">0</span></div>
+          <div class="card-header">
+            <h2 class="card-title">ANS command log</h2>
+            <span class="log-actions">
+              <button type="button" id="btn-export-md" class="btn btn-secondary btn-sm" title="Download a voyage report (Markdown)">Report .md</button>
+              <button type="button" id="btn-export-csv" class="btn btn-secondary btn-sm" title="Download the command log (CSV)">Log .csv</button>
+              <span id="log-count" class="count-pill mono">0</span>
+            </span>
+          </div>
           <ol id="command-log" class="command-log"><li class="empty-msg">No commands yet</li></ol>
         </section>
 
@@ -318,6 +337,7 @@
               <li><span class="swatch swatch-route"></span> Passage plan · active route · look-ahead</li>
               <li><span class="swatch swatch-berg"></span> Iceberg ▲ / bergy bit ▴ / growler • with stand-off ring</li>
               <li><span class="swatch swatch-arpa"></span> ARPA track + 6-min vector</li>
+              <li><span class="swatch swatch-ib"></span> Icebreaker, her planned track and the broken channel</li>
               <li><span class="swatch swatch-truth"></span> Ground truth (unreported ice)</li>
               <li><span class="swatch swatch-safety"></span> Safety contour (depth = draft + UKC)</li>
             </ul>

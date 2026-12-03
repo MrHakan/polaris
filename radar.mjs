@@ -38,7 +38,7 @@ export function detRange(sizeKey, band, env) {
   const base = RADAR_DET_NM[sizeKey][band];
   const icing = Math.pow(10, -(env.lossDb?.[band] ?? 0) / 40);
   const r = base * icing * precipFactor(band, env.snowMmH ?? 0);
-  return Math.min(r, horizonNm(BERG_SIZES[sizeKey].h));
+  return Math.min(r, horizonNm(BERG_SIZES[sizeKey]?.h ?? 22));   // vessels: 22 m superstructure
 }
 
 /** Single-scan detection probability. */

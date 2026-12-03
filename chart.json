@@ -28,6 +28,10 @@
     { "name": "Isbjørnbanken", "cx": 27.6, "cy": 14.4, "r": 1.4, "depth": 9.0 },
     { "name": "Fjordterskel", "cx": 20.6, "cy": 10.4, "r": 0.9, "depth": 14.0 }
   ],
+  "icebreaker": {
+    "name": "IB Nordstjerna (fictional)", "ice_class": "PC2", "station": { "x": 17.6, "y": 13.4 },
+    "dispatch_min": 15, "v_ow_kn": 16, "loa_m": 110, "beam_m": 26, "draft_m": 8.0
+  },
   "glacier_fronts": [
     { "name": "Kvitbreen front", "x": 22.6, "y": 7.6, "reach_nm": 3.5 }
   ],

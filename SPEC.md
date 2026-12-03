@@ -43,7 +43,7 @@ sim.planPath, sim.plan, sim.ship (ship particulars), sim.clock(t), sim.safetyDep
 
 ## 3. State (`sim.state`, rebuilt after every step)
 ```
-t, clock "HH:MM:SS", status "TRANSIT"|"REDUCED"|"HOLD"|"BESET"|"ARRIVED", leg, legName, lat, lon,
+t, clock "HH:MM:SS", status "TRANSIT"|"REDUCED"|"ESCORT"|"HOLD"|"BESET"|"ARRIVED", leg, legName, lat, lon,
 ship {x,y,hdg,cog,sog,stw,vOrder,vAtt,vPlan,xte,beset,loaNm,beamNm,iceClass,name},
 route [{name,x,y}] (passage plan), activePath [{x,y}] (current route incl. re-routes), pathAlong, remainNm, eta, etaS,
 detours, lastDetour {t, reason, path}, lookahead {path:[{x,y}], lengthNm, minRio, minLevel, firstElevatedNm,
@@ -63,6 +63,9 @@ heading {selected "gyro"|"gnss", gyroErr, gnssOk, trueHdg, gyro, gnss, speedErrD
 safeSpeed {vSafe, radarNm, visualNm, warnNm, stopNm}, icing {ppr, cls, key, cmh},
 polarCode [{id, ref, text, status "OK"|"CAUTION"|"FAIL"|"N/A", detail}], impacts [{t,id,size,speed,severity,known}],
 speedReasons [], alarms [{level,code,text,t,rule}], log [{t,clock,rule,level,text}],
+icebreaker {name,cls,x,y,hdg,sog,stw,phase "DISPATCHED"|"TRANSIT"|"ESCORT"|"RELEASED",readyClock,distNm,rio,level,gapNm,path}|null,
+icebreakerAvailable, channel [{x,y,f}] (f = fraction of the ice left in the channel), vessels [{id,size:"vessel",x,y,hdg,len,beam,h}],
+escort (bool), profile [{d (nm ahead), rio, level, v (attainable kn), p (pressure)}],
 triggerActive, fired, traceTsim [[step, rule, input, result, branch]] | null, arrived, arrivalT, arrivalClock
 ```
 Egg object: `{ct, ctText "9+", iceFree, openWater, fast, stages:[{code "1.", label, c, cRaw, form, typeKeys}], so, sd, sdC, text}`.
@@ -85,6 +88,7 @@ Egg object: `{ct, ctText "9+", iceFree, openWater, fast, stages:[{code "1.", lab
 | R13 | Spray icing (Overland PPR, open water only), Polar Service Temperature |
 | R14 | Ice information age (PC 9.3.1), ice chart updates |
 | R15 | Arrival within 0.3 nm of WP Last |
+| R16 | Icebreaker escort (POLARIS 1.6): request on no-route / beset, transit, on-scene escort route (icebreaker capability), gap control 0.4 nm, channel ice for the escorted RIO (1.6.1), icebreaker RIO (1.6.2/1.6.3), release |
 
 ## 5. Views
 `view3d.mjs`: `createView3D(canvas, {world, ice, chart})` → `{render(state), resize(), setCamera(mode), setViewShift(ndc), dispose()}`

@@ -17,7 +17,7 @@ import {
 } from "./tables.mjs";
 import { eggFromConcentrations, polarisRio, polarisRioFromEgg, rioRowFor } from "./eggcode.mjs";
 import { buildWorld, makeRng, DEG, clamp, bearingOf, unitOf, hash2, fmtLat, fmtLon, NM_M } from "./world.mjs";
-import { createIceField, ICE_STEP_S, PRESSURE_LABELS } from "./ice.mjs";
+import { createIceField, ICE_STEP_S, PRESSURE_LABELS, equivalentThickness } from "./ice.mjs";
 import { createRadar } from "./radar.mjs";
 import { aStar, smoothPath, pathLength, pointAlong, projectOnPath } from "./route.mjs";
 
@@ -39,6 +39,16 @@ const BERG_UNCERT_NM = 0.1;
 const HEADING_DISC_DEG = 1.5;
 const ICE_CHART_MAX_AGE_H = 12;
 export const END_S = 9 * 3600;            // hard stop (15:00 UTC)
+
+// Icebreaker escort (POLARIS 1.6) — OWN model parameters.
+export const IB_FOLLOW_NM = 0.4;          // escorted ship keeps this gap behind the icebreaker
+const IB_MEET_NM = 0.5;                   // icebreaker "on scene" distance
+const IB_ESCORT_MAX_KN = 8;               // escort speed limit
+const IB_REPLAN_S = 120;
+export const CHANNEL_F0 = 0.45;           // fraction of the ice left in a fresh channel (broken, part pushed aside)
+const CHANNEL_CLOSE_PER_H = 0.3;          // channel closing (fraction/h) without pressure, + 1.5/h per pressure level
+const CHANNEL_HALFW_NM = 0.08;            // the ship uses channel ice within this distance of the channel line
+const ESCORT_RELEASE_S = 300;             // escort released after the unescorted route has been clear this long
 
 const field = (key, label, min, max, step, value, options) => ({
   key, label, min, max, step, default: value, ...(options ? { options } : {})
@@ -84,6 +94,11 @@ export const TRIGGER_TYPES = [
   {
     type: "ice_decay", label: "Ice decay confirmed (POLARIS Table 1.4)",
     fields: [field("confirmed", "Confirmed by ice navigator", 0, 0, 1, "yes", ["yes", "no"])]
+  },
+  {
+    type: "icebreaker", label: "Icebreaker support (POLARIS 1.6)",
+    fields: [field("available", "Icebreaker available", 0, 0, 1, "no", ["no", "yes"]),
+      field("dispatch_min", "Dispatch delay (min)", 0, 240, 1, 15)]
   },
   {
     type: "heading_fault", label: "Heading sensor fault (PC 9.3.2.2/9.3.2.3)",
@@ -216,6 +231,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
   const beamNm = SHIP.beam_m / NM_M, loaNm = SHIP.loa_m / NM_M;
   const vPlan = chart.route.plan_kn ?? SHIP.v_plan_kn;
   const regimeH = ice.regimes.find(r => r.id === "H")?.idx ?? null;
+  const IB = chart.icebreaker ?? null;      // icebreaker on stand-by in the area (chart.json)
 
   let S;
   const sim = {
@@ -266,7 +282,8 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
       lossDb: { X: 0, S: 0 }, lossTarget: 0, heaterOk: true,
       impacts: [], traceTsim: null, tracing: null, speedReasons: [], vSafe: null, safe: null,
       episodes: new Set(), lastLevel: null, elevatedTried: false, polarCode: [], icing: null,
-      lastEgg: "", triggerActive: false, lookPath: []
+      lastEgg: "", triggerActive: false, lookPath: [],
+      ib: null, ibAvail: Boolean(IB), ibDispatchMin: IB?.dispatch_min ?? 15, channel: [], chanGrid: new Map(), escort: null, profile: []
     };
     ice.step(1e-6, iceEnv());   // velocity field + derived fields at t = 0 (dt ≈ 0: no motion)
     ice.t = 0; ice.lastStepT = 0;
@@ -328,6 +345,10 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
         case "sea_state": ramp("seaState", tr.to, 120); break;
         case "air_temp": ramp("airC", tr.to_c, 600); break;
         case "ice_decay": S.env.decayConfirmed = tr.confirmed === "yes"; break;
+        case "icebreaker":
+          S.ibAvail = Boolean(IB) && tr.available === "yes"; S.ibDispatchMin = tr.dispatch_min;
+          if (!S.ibAvail && S.ib && S.ib.phase !== "ESCORT") { log(16, "CAUTION", `ICEBREAKER ${S.ib.name} RECALLED — not available`); S.ib = null; }
+          break;
         case "antenna_icing": S.lossTarget = tr.loss_db; S.heaterOk = tr.heater === "ok"; break;
         case "heading_fault":
           if (tr.source === "gyro") { S.heading.gyroFault = true; S.heading.gyroBiasTarget = tr.err_deg; }
@@ -537,7 +558,9 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
   function shipStep(dt) {
     const sp = S.ship;
     const i = world.index(sp.x, sp.y);
-    const at = ice.sample(sp.x, sp.y);
+    let at = ice.sample(sp.x, sp.y);
+    const chanF = S.channel.length ? channelFactorAt(sp.x, sp.y) : null;
+    if (chanF !== null) at = channelIce(at, chanF);            // in the icebreaker's channel
     sp.ice = at;
     sp.vAtt = attainableSpeed(at.hEq, at.pressure, iceClass, SHIP.v_ow_kn);
     // Beset: cannot make way (< 0.5 kn) for 30 s; released when > 1.5 kn attainable.
@@ -546,7 +569,14 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     else sp.besetN = 0;
 
     const stopped = S.arrived || sp.beset || S.hold;
-    const target = stopped ? 0 : Math.min(sp.vOrder, sp.vAtt);
+    let target = stopped ? 0 : Math.min(sp.vOrder, sp.vAtt);
+    if (S.escort && S.ib) {
+      // Escort: keep the gap behind the icebreaker (never overtake into unbroken ice).
+      const gap = S.escort.gap ?? 0;
+      const vFollow = gap < IB_FOLLOW_NM - 0.15 ? 0 : clamp(S.ib.sog + 4 * (gap - IB_FOLLOW_NM), 0, vPlan);
+      target = Math.min(target, vFollow);
+      sp.vFollow = vFollow;
+    } else sp.vFollow = null;
     const down = sp.vAtt < sp.stw - 0.05 ? 6 : SHIP.decel_kn_min;   // ice brakes the ship quickly
     sp.stw = target >= sp.stw ? moveToward(sp.stw, target, SHIP.accel_kn_min / 60 * dt) : moveToward(sp.stw, target, down / 60 * dt);
 
@@ -636,6 +666,21 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
   // -------------------------------------------------------------------------------------------------
   function ownRegime() {
     const sp = S.ship, c = world.cell, R = OWN_REGIME_NM;
+    // POLARIS 1.6.1: under escort the ice regime is the ice in the icebreaker's channel immediately ahead.
+    const chanF = S.escort && S.channel.length ? channelFactorAt(sp.x, sp.y) : null;
+    if (chanF !== null) {
+      const at = S.ship.ice ?? channelIce(ice.sample(sp.x, sp.y), chanF);
+      const conc = Array.from(at.conc);
+      const forms = {};
+      ICE_TYPES.forEach((t, k) => { if (conc[k] > 0) forms[t.key] = k === TYPE_INDEX.new ? "X" : "1"; });
+      const egg = eggFromConcentrations(conc, { forms });
+      return {
+        conc: conc.map(r2), egg, regimeName: "Icebreaker channel", regimeIdx: null, channel: r2(chanF),
+        ct: r2(conc.reduce((a, b2) => a + b2, 0)), ctPoint: r2(at.ct), hEq: r2(at.hEq), ridged: 0, sail: 0, pressure: at.pressure,
+        pressureLabel: PRESSURE_LABELS[at.pressure], floe: "1", fast: false,
+        drift: { u: r2(at.u), v: r2(at.v), kn: r2(Math.hypot(at.u, at.v)), dir: Math.round(bearingOf(at.u, at.v)) }
+      };
+    }
     const conc = new Float64Array(NT), formW = ICE_TYPES.map(() => ({})), regCount = new Map();
     let n = 0;
     const ix0 = Math.floor((sp.x - R) / c), ix1 = Math.floor((sp.x + R) / c);
@@ -691,8 +736,9 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     return out;
   }
 
-  function scanAhead(bergsKnown) {
+  function scanAhead(bergsKnown, { escort = Boolean(S.escort) } = {}) {
     const sp = S.ship;
+    const rowE = escort ? rioRowFor(iceClass, polarisOpts().decayed, polarisOpts().conservative) : null;
     const proj = projectOnPath(S.path, sp, S.pathSeg);
     const remain = pathLength(S.path) - proj.along;
     const L = Math.min(remain, Math.max(LOOKAHEAD_MIN_NM, Math.min(6, Math.max(sp.sog, 1) * LOOKAHEAD_MIN / 60)));
@@ -704,7 +750,14 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
       pts.push({ x: p.x, y: p.y });
       const i = world.index(p.x, p.y);
       if (i < 0) continue;
-      const rio = S.rioGrid[i];
+      let rio = S.rioGrid[i];
+      if (escort) {
+        // Channel ice ahead (POLARIS 1.6.1): broken by the icebreaker, concentration × f.
+        const f = channelFactorAt(p.x, p.y) ?? CHANNEL_F0;
+        let r = 0, tot = 0;
+        for (let k = 0; k < NT; k++) { const cc = ice.conc[i * NT + k] * f; r += cc * rowE[k + 1]; tot += cc; }
+        rio = r + Math.max(0, 10 - tot) * rowE[0];
+      }
       if (rio < minRio) { minRio = rio; minAt = d; }
       const lvl = rioLevel(rio, iceClass);
       if (lvl === "ELEVATED" && firstElevated === null) firstElevated = d;
@@ -715,7 +768,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
       if (world.land[i] || world.depth[i] < SD) o = { type: "SHALLOW", text: `depth ${world.depth[i].toFixed(1)} m < safety depth ${SD.toFixed(1)} m` };
       else if (ice.fast[i]) o = { type: "FAST ICE", text: "fast ice" };
       else if (!esc && lvl === "SPECIAL") o = { type: "POLARIS", text: `RIO ${rio.toFixed(1)} — operation subject to special consideration` };
-      else if (!esc && ice.pressure[i] >= 2) o = { type: "PRESSURE", text: `ice pressure ${PRESSURE_LABELS[ice.pressure[i]].toLowerCase()}` };
+      else if (!esc && ice.pressure[i] >= (escort ? 3 : 2)) o = { type: "PRESSURE", text: `ice pressure ${PRESSURE_LABELS[ice.pressure[i]].toLowerCase()}` };
       else {
         const tArr = d / v;                  // hours until the ship is there
         for (const b of bergsKnown) {
@@ -728,7 +781,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
       }
       if (o) obstruction = { ...o, distNm: r2(d), x: p.x, y: p.y, along: proj.along + d };
     }
-    S.lookPath = pts;
+    if (!escort || !S.lookPathKeep) S.lookPath = pts;
     return {
       lengthNm: r2(L), minRio: Number.isFinite(minRio) ? r1(minRio) : null, minRioAtNm: minAt === null ? null : r2(minAt),
       minLevel: Number.isFinite(minRio) ? rioLevel(minRio, iceClass) : "NORMAL",
@@ -769,8 +822,14 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
       if (lvl === "ELEVATED") ve = Math.min(ve, lim) / 1.3;     // POLARIS 1.4.5: avoid elevated where possible
       cost[i] = 1 / Math.max(0.5, ve);
     }
-    // Iceberg stand-off discs swept along the berg's drift until the ship passes it, + 0.1 nm clearance
-    // (the look-ahead tests the bare disc, so a fresh detour is not flagged again by small drift/ARPA noise).
+    stampBergs(blocked, cost, bergsKnown);
+    return { nx, ny, cell, blocked, cost };
+  }
+
+  // Iceberg stand-off discs swept along the berg's drift until the ship passes it, + 0.1 nm clearance
+  // (the look-ahead tests the bare disc, so a fresh detour is not flagged again by small drift/ARPA noise).
+  function stampBergs(blocked, cost, bergsKnown) {
+    const { nx, ny, cell } = world;
     const sp = S.ship, v = Math.max(sp.stw, 3);
     for (const b of bergsKnown) {
       const tPass = Math.min(1, Math.hypot(b.x - sp.x, b.y - sp.y) / v + 0.15);   // hours
@@ -783,7 +842,252 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
         if (segDist(x, y, b.x, b.y, ex, ey) <= r) { blocked[iy * nx + ix] = 1; cost[iy * nx + ix] = 99; }
       }
     }
+  }
+
+  // -------------------------------------------------------------------------------------------------
+  // Icebreaker escort (POLARIS 1.6)
+  // -------------------------------------------------------------------------------------------------
+  /** Grid for the icebreaker's own planning: its class capability; only severe pressure, land, shallows,
+   *  fast ice and berg stand-off block it. Cells within 0.6 nm of the own ship are never blocked by pressure. */
+  function buildIbGrid(bergsKnown) {
+    const { nx, ny, cell, N } = world;
+    const blocked = new Uint8Array(N), cost = new Float32Array(N);
+    const haz = staticHazards(), sp = S.ship;
+    for (let i = 0; i < N; i++) {
+      if (haz[i] || ice.fast[i]) { blocked[i] = 1; cost[i] = 99; continue; }
+      const x = (i % nx + 0.5) * cell, y = (Math.floor(i / nx) + 0.5) * cell;
+      if (ice.pressure[i] >= 3 && Math.hypot(x - sp.x, y - sp.y) > 0.6) { blocked[i] = 1; cost[i] = 99; continue; }
+      cost[i] = 1 / Math.max(0.5, Math.min(IB.v_ow_kn, attainableSpeed(ice.hEq[i], ice.pressure[i], IB.ice_class, IB.v_ow_kn)));
+    }
+    stampBergs(blocked, cost, bergsKnown);
     return { nx, ny, cell, blocked, cost };
+  }
+
+  function ibPlan(grid, from, to) {
+    const r = aStar(grid, from, to, { escape: 0.6, minCostPerNm: 1 / IB.v_ow_kn });
+    return r ? smoothPath(grid, r.path, { escape: 0.6, from }) : null;
+  }
+
+  function requestIcebreaker(reason, rule) {
+    if (S.ib && S.ib.phase !== "RELEASED") return;
+    if (!IB || !S.ibAvail) {
+      once("noib", rule, "ALARM", "NO ICEBREAKER AVAILABLE — hold position and await improving ice conditions");
+      return;
+    }
+    const from = S.ib ? { x: S.ib.x, y: S.ib.y, hdg: S.ib.hdg } : { ...IB.station, hdg: 0 };
+    S.ib = {
+      name: IB.name, cls: IB.ice_class, x: from.x, y: from.y, hdg: from.hdg, stw: 0, sog: 0, vAtt: IB.v_ow_kn,
+      phase: "DISPATCHED", tReq: S.t, tReady: S.t + S.ibDispatchMin * 60, path: null, pathSeg: 0, replanT: -1e9,
+      rio: null, level: "NORMAL", reason, lastChan: null, meetT: null
+    };
+    log(16, "ALARM", `ICEBREAKER ${IB.name} REQUESTED (${reason}) — under way from her station at ${clock(S.ib.tReady)}`);
+    S.force = true;
+  }
+
+  // Channel points in 0.2 nm buckets (spatial hash) for fast look-ups.
+  const chanKey = (x, y) => Math.floor(x / world.cell) * 4096 + Math.floor(y / world.cell);
+  function chanIndexAdd(c) {
+    const k = chanKey(c.x, c.y);
+    let a = S.chanGrid.get(k);
+    if (!a) { a = []; S.chanGrid.set(k, a); }
+    a.push(c);
+  }
+  function chanReindex() { S.chanGrid = new Map(); for (const c of S.channel) chanIndexAdd(c); }
+
+  /** Smallest channel factor f (fraction of ice left) within the channel half-width of a point, or null. */
+  function channelFactorAt(x, y) {
+    let best = null;
+    const h2 = CHANNEL_HALFW_NM * CHANNEL_HALFW_NM;
+    const cx = Math.floor(x / world.cell), cy = Math.floor(y / world.cell);
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      const a = S.chanGrid.get((cx + dx) * 4096 + cy + dy);
+      if (!a) continue;
+      for (const c of a) {
+        const ex = c.x - x, ey = c.y - y;
+        if (ex * ex + ey * ey <= h2 && (best === null || c.f < best)) best = c.f;
+      }
+    }
+    return best;
+  }
+
+  /** Ice of a cell sample seen inside the channel: broken (brash), concentration × f, no ridges. */
+  function channelIce(at, f) {
+    const conc = Array.from(at.conc, c => c * f);
+    return { ...at, conc, ct: at.ct * f, hEq: equivalentThickness(conc, 0, 0, "1"), ridged: 0, sail: 0, floe: "1", channel: f };
+  }
+
+  /** Channel drift with the ice and closing (every ice step). */
+  function channelStep(dtS) {
+    const dth = dtS / 3600;
+    for (const c of S.channel) {
+      const i = world.index(c.x, c.y);
+      if (i < 0) { c.f = 1; continue; }
+      c.x += ice.u[i] * dth; c.y += ice.v[i] * dth;
+      c.f = Math.min(1, c.f + dth * (CHANNEL_CLOSE_PER_H + 1.5 * ice.pressure[i]));
+    }
+    S.channel = S.channel.filter(c => c.f < 0.97 && S.t - c.t < 4 * 3600);
+    chanReindex();
+  }
+
+  /** Icebreaker motion: LOS on its path; speed from its h–v curve, escort gap control. */
+  function ibStep(dt) {
+    const b = S.ib;
+    if (!b) return;
+    if (b.phase === "DISPATCHED") {
+      if (S.t < b.tReady) return;
+      b.phase = "TRANSIT"; b.replanT = -1e9;
+      log(16, "INFO", `ICEBREAKER ${b.name} UNDER WAY to the ship, ${Math.hypot(b.x - S.ship.x, b.y - S.ship.y).toFixed(1)} nm`);
+    }
+    const at = ice.sample(b.x, b.y);
+    b.vAtt = attainableSpeed(at.hEq, at.pressure, IB.ice_class, IB.v_ow_kn);
+    let target = 0;
+    if (b.phase === "TRANSIT") target = Math.min(14, b.vAtt);
+    else if (b.phase === "ESCORT" && S.escort) {
+      const gap = S.escort.gap ?? 1;
+      const lead = gap > 0.9 ? 0.15 : gap > 0.6 ? 0.6 : 1;          // wait for the escorted ship
+      target = Math.min(IB_ESCORT_MAX_KN, b.vAtt) * lead;
+    }
+    const up = 1.5 / 60 * dt, dn = (b.vAtt < b.stw ? 6 : 3) / 60 * dt;
+    b.stw = target >= b.stw ? moveToward(b.stw, target, up) : moveToward(b.stw, target, dn);
+    if (b.path && b.path.length >= 2 && b.stw > 0.05) {
+      const proj = projectOnPath(b.path, b, b.pathSeg);
+      b.pathSeg = proj.seg;
+      const la = pointAlong(b.path, proj.along + 0.25);
+      const des = bearingOf(la.x - b.x, la.y - b.y);
+      b.hdg = (b.hdg + clamp(angDiff(des, b.hdg), -0.8 * dt, 0.8 * dt) + 360) % 360;
+      if (proj.along >= pathLength(b.path) - 0.02 && b.phase !== "ESCORT") b.stw = Math.min(b.stw, 2);
+    }
+    const h = unitOf(b.hdg);
+    const vx = b.stw * h.x + at.u * (at.ct / 10) * 0.4, vy = b.stw * h.y + at.v * (at.ct / 10) * 0.4;
+    const nx = b.x + vx * dt / 3600, ny = b.y + vy * dt / 3600;
+    if (!world.isLand(nx, ny) && world.depthAt(nx, ny) >= IB.draft_m + 0.5) { b.x = nx; b.y = ny; }
+    b.sog = Math.hypot(vx, vy);
+    // Broken channel behind her (only where there is ice to break).
+    if (at.ct > 0.5 && b.stw > 0.5 && (!b.lastChan || Math.hypot(b.x - b.lastChan.x, b.y - b.lastChan.y) >= 0.03)) {
+      b.lastChan = { x: b.x, y: b.y };
+      const c = { x: b.x, y: b.y, t: S.t, f: CHANNEL_F0 };
+      S.channel.push(c); chanIndexAdd(c);
+      if (S.channel.length > 3000) { S.channel.shift(); chanReindex(); }
+    }
+  }
+
+  /** R16 — icebreaker escort decisions (every rule cycle). */
+  function escortRules(bergsKnown) {
+    const b = S.ib;
+    if (!b) { trace("R16", "icebreaker", "none requested", "—"); return; }
+    const sp = S.ship;
+    const dist = Math.hypot(b.x - sp.x, b.y - sp.y);
+    // POLARIS 1.6.2: the icebreaker evaluates its own RIO.
+    const ibRio = polarisRio(Array.from(ice.concAt(b.x, b.y)), IB.ice_class);
+    b.rio = ibRio.rio; b.level = ibRio.level;
+    if (ibRio.level !== "NORMAL") once("ibrio", 16, "CAUTION", `ICEBREAKER RIO ${ibRio.rio.toFixed(1)} (${IB.ice_class}) below 0 — escorted operation reconsidered (POLARIS 1.6.3)`);
+    if (b.phase === "TRANSIT") {
+      if (dist <= IB_MEET_NM) {
+        // On scene: plan the escort route from the ship to the destination with the icebreaker's capability
+        // (retried every 2 min while no route exists).
+        if (S.t - (b.planT ?? -1e9) < 120) return;
+        b.planT = S.t;
+        const grid = buildIbGrid(bergsKnown);
+        const goal = S.path[S.path.length - 1];
+        const route = ibPlan(grid, sp, goal);
+        if (!route) {
+          once("escort-deferred", 16, "CAUTION", "ESCORT DEFERRED — no route even for the icebreaker (severe pressure); icebreaker stands by");
+          b.path = null; b.stw = 0;
+          return;
+        }
+        startEscort(route, grid);
+      } else if (S.t - b.replanT >= IB_REPLAN_S) {
+        b.replanT = S.t;
+        const route = ibPlan(buildIbGrid(bergsKnown), b, sp);
+        if (route) { b.path = route; b.pathSeg = 0; }
+      }
+      trace("R16", `${b.name} transit, ${dist.toFixed(2)} nm`, `RIO(ib) ${b.rio.toFixed(1)}`, "TRANSIT");
+      return;
+    }
+    if (b.phase === "ESCORT") {
+      const e = S.escort;
+      const sOn = projectOnPath(e.path, sp, 0), iOn = projectOnPath(e.path, b, 0);
+      e.gap = iOn.along - sOn.along;
+      // Release: on arrival, or when the unescorted route ahead has been clear for 5 min.
+      const clear = !S.aheadPlain?.obstruction && S.ownPlainLevel === "NORMAL";
+      e.clearS = clear ? (e.clearS ?? 0) + RULE_PERIOD_S : 0;
+      if (S.arrived || e.clearS >= ESCORT_RELEASE_S) {
+        b.phase = "RELEASED"; b.path = null;
+        log(16, "INFO", S.arrived ? `ESCORT COMPLETED at ${plan[plan.length - 1].name} — icebreaker ${b.name} released`
+          : `ICE CONDITIONS PERMIT INDEPENDENT NAVIGATION — escort completed, icebreaker ${b.name} released`);
+        S.escort = null;
+        S.force = true;
+        return;
+      }
+      trace("R16", `escort: gap ${e.gap.toFixed(2)} nm, icebreaker ${b.stw.toFixed(1)} kn`, `RIO(ib) ${b.rio.toFixed(1)} ${b.level}`, "ESCORT");
+      return;
+    }
+    trace("R16", `${b.name} ${b.phase.toLowerCase()}`, b.phase === "DISPATCHED" ? `under way ${clock(b.tReady)}` : "", b.phase);
+  }
+
+  function startEscortReplan(route, grid, obs) {
+    const b = S.ib;
+    const iOn = projectOnPath(route, b, 0);
+    const j = pointAlong(route, Math.max(iOn.along, IB_FOLLOW_NM + 0.05));
+    const toJoin = ibPlan(grid, b, j) ?? [{ x: b.x, y: b.y }, { x: j.x, y: j.y }];
+    b.path = [...toJoin, ...route.slice(j.seg + 1)];
+    b.pathSeg = 0;
+    S.escort.path = route;
+    S.path = route.map(p => ({ x: p.x, y: p.y }));
+    S.pathSeg = 0; S.pathAlong = 0;
+    S.detours.push({ t: S.t, reason: "escort route re-planned", path: S.path.map(p => ({ ...p })) });
+    log(16, "INFO", `ESCORT ROUTE RE-PLANNED by ${b.name}: ${obs.type} ${obs.distNm} nm ahead (${obs.text})`);
+  }
+
+  /** RIO and attainable speed along the active route ahead (voyage profile), every 0.25 nm up to 25 nm. */
+  function routeProfile() {
+    const out = [];
+    if (!S.path || S.path.length < 2) return out;
+    const start = S.pathAlong ?? 0;
+    const L = Math.min(25, pathLength(S.path) - start);
+    const o = polarisOpts();
+    const row = S.escort ? rioRowFor(iceClass, o.decayed, o.conservative) : null;
+    const tmp = new Array(NT);
+    for (let d = 0; d <= L + 1e-9; d += 0.25) {
+      const p = pointAlong(S.path, start + d);
+      const i = world.index(p.x, p.y);
+      if (i < 0 || world.land[i]) continue;
+      let rio = S.rioGrid[i], hEq = ice.hEq[i];
+      if (row) {
+        const f = channelFactorAt(p.x, p.y) ?? CHANNEL_F0;
+        let r = 0, tot = 0;
+        for (let k = 0; k < NT; k++) { tmp[k] = ice.conc[i * NT + k] * f; r += tmp[k] * row[k + 1]; tot += tmp[k]; }
+        rio = r + Math.max(0, 10 - tot) * row[0];
+        hEq = equivalentThickness(tmp, 0, 0, "1");
+      }
+      const v = Math.min(vPlan, attainableSpeed(hEq, ice.pressure[i], iceClass, SHIP.v_ow_kn));
+      out.push({ d: r2(d), rio: Number.isFinite(rio) ? r1(rio) : null, level: Number.isFinite(rio) ? rioLevel(rio, iceClass) : "NORMAL", v: r1(v), p: ice.pressure[i] });
+    }
+    return out;
+  }
+
+  function startEscort(route, grid) {
+    const b = S.ib, sp = S.ship;
+    // The icebreaker joins the escort route 0.4 nm ahead of the ship, then leads along it.
+    const join = pointAlong(route, IB_FOLLOW_NM + 0.05);
+    const toJoin = ibPlan(grid, b, join) ?? [{ x: b.x, y: b.y }, { x: join.x, y: join.y }];
+    const rest = route.slice(join.seg + 1);
+    b.path = [...toJoin, ...rest];
+    b.pathSeg = 0;
+    b.phase = "ESCORT"; b.meetT = S.t;
+    S.escort = { path: route, gap: 0, clearS: 0, t0: S.t };
+    S.path = route.map(p => ({ x: p.x, y: p.y }));
+    S.pathSeg = 0; S.pathAlong = 0;
+    S.detours.push({ t: S.t, reason: "icebreaker escort route", path: S.path.map(p => ({ ...p })) });
+    // Breaking the ship out: channel around her position.
+    for (let k = -2; k <= 2; k++) {
+      const c = { x: sp.x + 0.02 * k * Math.sin(sp.hdg * DEG), y: sp.y + 0.02 * k * Math.cos(sp.hdg * DEG), t: S.t, f: CHANNEL_F0 };
+      S.channel.push(c); chanIndexAdd(c);
+    }
+    log(16, "INFO", `ICEBREAKER ${b.name} ON SCENE — ESCORT COMMENCED: follow in the channel at ${IB_FOLLOW_NM} nm, VHF watch (POLARIS 1.6), route ${pathLength(route).toFixed(1)} nm`);
+    if (S.hold) { log(16, "INFO", "RESUME PASSAGE UNDER ICEBREAKER ESCORT"); S.hold = null; clearAlarm("HOLD"); }
+    S.noPathAhead = null;
+    S.force = true;
   }
 
   function pathHours(grid, path) {
@@ -875,7 +1179,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     }
     S.lastTableKey = tableKey;
     const polChart = polarisRioFromEgg(own.egg, iceClass, { decayed: po.decayed });
-    S.polaris = { ...pol, confirmed: po.confirmed };
+    S.polaris = { ...pol, confirmed: po.confirmed, escort: own.regimeName === "Icebreaker channel" };
     S.polarisChart = polChart;
     trace("R2", `${iceClass}, Table ${pol.table}${pol.conservative ? ", conservative columns (no confirmed obs.)" : ""}`,
       `RIO ${pol.rio.toFixed(1)} → ${pol.level}`, pol.level === "NORMAL" ? "RIO ≥ 0" : pol.level === "ELEVATED" ? "−10 ≤ RIO < 0" : "special consideration");
@@ -896,6 +1200,13 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     const bergsKnown = knownBergTargets();
     const ahead = scanAhead(bergsKnown);
     S.ahead = ahead;
+    if (S.escort) {
+      // Would the ship manage alone? (escort release test, without the channel)
+      S.lookPathKeep = true;
+      S.aheadPlain = scanAhead(bergsKnown, { escort: false });
+      S.lookPathKeep = false;
+      S.ownPlainLevel = rioLevel(polarisRio(Array.from(ice.concAt(S.ship.x, S.ship.y)), iceClass, polarisOpts()).rio, iceClass);
+    }
     trace("R3", `look-ahead ${ahead.lengthNm} nm (${LOOKAHEAD_MIN} min run)`,
       `min RIO ${ahead.minRio ?? "—"} (${ahead.minLevel})${ahead.obstruction ? `; obstruction ${ahead.obstruction.type} at ${ahead.obstruction.distNm} nm` : ""}`,
       ahead.obstruction ? "OBSTRUCTED" : "CLEAR");
@@ -1010,6 +1321,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     for (const tr of radar.tracks.values()) {
       if (!tr.tracked) continue;
       const b = S.bergs.find(x => x.id === tr.id);
+      if (!b) continue;                                   // vessels (icebreaker) are not glacial ice
       // Hysteresis: an active CPA alarm clears only beyond stand-off + 0.1 nm or TCPA > 35 min.
       const hyst = prevCpa?.id === tr.id ? 0.1 : 0;
       const so = b.standoffNm + (b.len / 2) / NM_M;
@@ -1036,7 +1348,17 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
 
     // R8 — Route: re-plan around obstructions (POLARIS special, pressure, berg stand-off, shallow, fast ice).
     const obs = ahead.obstruction;
-    if (obs && !S.arrived) {
+    if (S.escort) {
+      // Under escort the icebreaker plans; an obstruction in the channel ahead → re-plan the escort route.
+      if (obs && S.t - S.replanT >= REPLAN_COOLDOWN_S) {
+        S.replanT = S.t;
+        const grid = buildIbGrid(bergsKnown);
+        const route = ibPlan(grid, sp, S.path[S.path.length - 1]);
+        if (route) { startEscortReplan(route, grid, obs); }
+        else once(`escort-stop|${obs.type}`, 16, "ALARM", `ESCORT STOPPED: ${obs.text} — icebreaker and ship hold`);
+      }
+      trace("R8", "escort route (icebreaker)", obs ? `obstruction ${obs.type} at ${obs.distNm} nm` : "clear", obs ? "ESCORT RE-PLAN" : "FOLLOW");
+    } else if (obs && !S.arrived) {
       const key = `${obs.type}|${obs.id ?? ""}`;
       const cool = S.t - S.replanT >= REPLAN_COOLDOWN_S || key !== S.lastObsKey;
       if (cool) {
@@ -1051,6 +1373,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
         } else {
           S.noPathAhead = obs;
           once(`nopath|${key}`, 8, "ALARM", `NO SAFE ROUTE around ${obs.type} (${obs.text}) — CALL MASTER, INFORM SCC, REQUEST ICEBREAKER ASSISTANCE`);
+          requestIcebreaker(`no safe route: ${obs.text}`, 8);
         }
       } else trace("R8", `obstruction ${obs.type} at ${obs.distNm} nm`, "re-plan cooldown", "WAIT");
     } else {
@@ -1073,7 +1396,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
       if (ahead.firstElevatedNm === null && S.t - (S.elevatedSeenT ?? -1e9) > 120) S.elevatedTried = false;
     }
     // Stop short of an obstruction that has no way round.
-    if (S.noPathAhead) {
+    if (S.noPathAhead && !S.escort) {
       const a2 = scanAhead(bergsKnown);
       if (a2.obstruction && a2.obstruction.distNm <= HOLD_BEFORE_NM && !S.hold) {
         S.hold = a2.obstruction.text; S.holdT = S.t;
@@ -1090,7 +1413,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     // R9 — Ice pressure & besetting.
     if (sp.beset) {
       setAlarm("BESET", "ALARM", `BESET IN ICE (attainable ${sp.vAtt.toFixed(1)} kn, pressure ${own.pressureLabel.toLowerCase()})`, 9);
-      if (once("beset", 9, "ALARM", "BESET — STOP ENGINES (protect propeller/rudder), CALL MASTER, INFORM SCC, REQUEST ICEBREAKER ASSISTANCE")) { /* logged */ }
+      if (once("beset", 9, "ALARM", "BESET — STOP ENGINES (protect propeller/rudder), CALL MASTER, INFORM SCC, REQUEST ICEBREAKER ASSISTANCE")) requestIcebreaker("ship beset", 9);
     } else {
       if (S.alarms.has("BESET")) { clearAlarm("BESET", 9, "FREED FROM BESETTING — resume passage"); endEpisode("beset"); }
     }
@@ -1098,6 +1421,9 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     else if (own.pressure === 1) setAlarm("PRESSURE", "CAUTION", "ICE PRESSURE SLIGHT at ship", 9);
     else clearAlarm("PRESSURE");
     trace("R9", `pressure ${own.pressureLabel}, attainable ${sp.vAtt.toFixed(1)} kn`, sp.beset ? "BESET" : "free", sp.beset ? "BESET" : "OK");
+
+    // R16 — Icebreaker escort (POLARIS 1.6).
+    escortRules(bergsKnown);
 
     // R5 — Ice resistance: attainable speed (h–v curve).
     if (sp.vAtt < 3 && !S.arrived) {
@@ -1118,6 +1444,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     // 1-kn dead band below plan speed: a safe speed hovering at plan speed does not toggle the order.
     if (vSafe < vCap && vSafe < vPlan - 1) { vCap = vSafe; reasons.push(`safe speed: growler detection ${r2(warnNm)} nm`); }
     if (nearestBerg && nearestBerg.d < 0.3 && 4 < vCap) { vCap = 4; reasons.push(`${nearestBerg.label} ${nearestBerg.id} close (stand-off)`); }
+    if (S.escort) reasons.push(`escort: follow ${S.ib.name} at ${IB_FOLLOW_NM} nm`);
     if (S.hold || S.arrived) { vCap = 0; reasons.push(S.arrived ? "arrived" : "hold"); }
     let vOrder = Math.max(0, Math.floor(vCap / 0.5 + 1e-9) * 0.5);
     // Hysteresis: reductions at once; an increase only after the higher cap has held ≥ 60 s and is ≥ 1 kn up
@@ -1141,6 +1468,8 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     if ((pol.level === "ELEVATED" || pol.level === "SPECIAL") && sp.stw > limNow + 0.5 && S.t - S.levelSince > grace) {
       setAlarm("ICE_LOAD", "ALARM", `SPEED ${sp.stw.toFixed(1)} kn ABOVE POLARIS LIMIT ${pol.level === "ELEVATED" ? lim : 3} kn — hull ice load`, 10);
     } else clearAlarm("ICE_LOAD");
+
+    S.profile = routeProfile();
 
     // Polar Code chapter 9 / 12 / POLARIS checks.
     S.polarCode = POLAR_CODE_CHECKS.map(c => {
@@ -1182,9 +1511,11 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     envStep();
     if (S.t - ice.lastStepT >= ICE_STEP_S) {
       ice.step(ICE_STEP_S, iceEnv());
+      if (S.channel.length) channelStep(ICE_STEP_S);
       onIceUpdate();
     }
     bergStep(1);
+    ibStep(1);
     radarUpdate();
     shipStep(1);
     impactStep();
@@ -1198,7 +1529,8 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
   function radarUpdate() {
     const ctAt = (x, y) => { const i = world.index(x, y); return i < 0 ? 0 : ice.ct[i]; };
     S.radar = radar.update(S.t, { x: S.ship.x, y: S.ship.y, vx: S.ship.vx, vy: S.ship.vy },
-      S.bergs.filter(b => !b.hit || b.size === "growler" || b.size === "bergy_bit"),
+      [...S.bergs.filter(b => !b.hit || b.size === "growler" || b.size === "bergy_bit"),
+        ...(S.ib ? [{ id: "IB", size: "vessel", x: S.ib.x, y: S.ib.y }] : [])],
       { seaState: S.env.seaState, snowMmH: S.env.snowMmH, lossDb: S.lossDb, iceMode: S.iceMode, ctOwn: S.own?.ct ?? 0, ctAt,
         brgBiasDeg: Number.isFinite(S.heading.err) ? S.heading.err : 0 });
   }
@@ -1223,6 +1555,7 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
     if (S.arrived) status = "ARRIVED";
     else if (sp.beset) status = "BESET";
     else if (S.hold) status = "HOLD";
+    else if (S.escort) status = "ESCORT";
     else if (S.speedReasons.length && sp.vOrder < vPlan) status = "REDUCED";
     const legIdx = (() => {
       const p = projectOnPath(planPath, sp, 0);
@@ -1269,6 +1602,16 @@ export function createSim(chart, scenarioInput = {}, options = {}) {
         gnss: S.heading.gnssOk ? (sp.hdg + 0.1 + 360) % 360 : null, speedErrDeg: gyroSpeedError(sp.stw, sp.hdg, shipLat()) },
       safeSpeed: S.safe, icing: S.icing, polarCode: S.polarCode, impacts: S.impacts.slice(),
       speedReasons: S.speedReasons.slice(), safetyDepthM: SD,
+      icebreaker: S.ib ? {
+        name: S.ib.name, cls: S.ib.cls, x: S.ib.x, y: S.ib.y, hdg: S.ib.hdg, sog: S.ib.sog, stw: S.ib.stw, phase: S.ib.phase,
+        readyClock: clock(S.ib.tReady), distNm: Math.hypot(S.ib.x - sp.x, S.ib.y - sp.y), rio: S.ib.rio, level: S.ib.level,
+        gapNm: S.escort?.gap ?? null, path: S.ib.path ? S.ib.path.map(p => ({ x: p.x, y: p.y })) : null, available: S.ibAvail
+      } : null,
+      icebreakerAvailable: S.ibAvail,
+      channel: S.channel.map(c => ({ x: c.x, y: c.y, f: c.f })),
+      vessels: S.ib ? [{ id: "IB", size: "vessel", label: S.ib.name, x: S.ib.x, y: S.ib.y, hdg: S.ib.hdg, len: IB.loa_m, beam: IB.beam_m, h: 22 }] : [],
+      escort: Boolean(S.escort),
+      profile: S.profile,
       alarms: [...S.alarms.values()],
       log: S.log,
       triggerActive: S.triggerActive, fired: S.fired, traceTsim: S.traceTsim,

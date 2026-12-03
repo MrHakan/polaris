@@ -103,19 +103,21 @@ function loadScenario(sc, { keepClass = false } = {}) {
 function prerunEnd() {
   const token = ++app.prerunToken;
   app.endKnown = false;
+  $('slider-events').innerHTML = '';
   setSliderEnd(END_S);
   const sim = createSim(app.chart, app.scenario, { seed: 1, iceClass: app.iceClass });
   const slice = () => {
     if (token !== app.prerunToken) return;
     const t0 = performance.now();
     let s = sim.state;
-    while (performance.now() - t0 < 12 && !s.arrived && s.t < END_S) s = sim.step(120);
+    while (performance.now() - t0 < 25 && !s.arrived && s.t < END_S) s = sim.step(120);
     if (s.arrived || s.t >= END_S) {
       app.endKnown = true;
       setSliderEnd(s.arrived ? Math.min(END_S, s.arrivalT + 600) : END_S, s.arrived ? s.arrivalT : null);
+      setTimelineEvents(s.log);
       return;
     }
-    setTimeout(slice, 30);
+    setTimeout(slice, 15);
   };
   setTimeout(slice, 300);
 }
@@ -152,6 +154,7 @@ function scrubTo(t) {
   const work = () => {
     if (t < cur) app.sim.reset();
     app.state = app.sim.runUntil(t);
+    sound.known = new Set(app.state.alarms.map(a => `${a.code}|${a.level}`));   // no beeps for alarms skipped over
     app.dirtyMap = app.dirtyPanel = true;
     syncSlider();
     renderPanel(true);
@@ -194,6 +197,7 @@ function frame(now) {
     app.dirtyMap = true;
     syncSlider();
     if (now - app.lastPanel > 200) { renderPanel(); app.lastPanel = now; }
+    soundAlarms(app.state);
     if (app.follow) centerOnShip();
   }
   if (app.tab === 'chart' && app.dirtyMap) { app.dirtyMap = false; renderMap(); }
@@ -551,6 +555,7 @@ function drawChart(target, s) {
   if (app.layers.route) drawRoute(ctx);
   if (app.layers.bergs) drawBergs(ctx);
   if (app.layers.arpa) drawArpa(ctx);
+  drawIcebreaker(ctx, s);
   drawTrackAndShip(ctx);
   if (mini) drawMiniHud(ctx, W, H, s);
   else {
@@ -763,6 +768,40 @@ function drawArpa(ctx) {
   }
 }
 
+/** Icebreaker (POLARIS 1.6): broken channel (fades as it closes), her planned track and the vessel. */
+function drawIcebreaker(ctx, s) {
+  const ch = s.channel ?? [];
+  if (ch.length > 1) {
+    const w = Math.max(2.5, (26 / 1852) * RT.view.scale);
+    ctx.lineCap = 'round';
+    for (let k = 1; k < ch.length; k++) {
+      const a = ch[k - 1], b = ch[k];
+      if (Math.hypot(a.x - b.x, a.y - b.y) > 0.08) continue;
+      const [x1, y1] = toScreen(a.x, a.y), [x2, y2] = toScreen(b.x, b.y);
+      ctx.strokeStyle = `rgba(20, 60, 90, ${(0.75 * (1 - b.f)).toFixed(3)})`;
+      ctx.lineWidth = w + 2; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      ctx.strokeStyle = `rgba(225, 245, 255, ${(0.95 * (1 - b.f) + 0.1).toFixed(3)})`;
+      ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    }
+    ctx.lineCap = 'butt';
+  }
+  const ib = s.icebreaker;
+  if (!ib) return;
+  if (ib.path?.length > 1 && ib.phase !== 'RELEASED') drawPoly(ctx, ib.path, 'rgba(247, 103, 7, .85)', [4, 3], 1.6, false);
+  const [sx, sy] = toScreen(ib.x, ib.y);
+  const L = Math.max(16, (110 / 1852) * RT.view.scale), B = Math.max(6, (26 / 1852) * RT.view.scale);
+  ctx.save();
+  ctx.translate(sx, sy); ctx.rotate(ib.hdg * Math.PI / 180);
+  ctx.beginPath();
+  ctx.moveTo(0, -L / 2); ctx.lineTo(B / 2, -L / 5); ctx.lineTo(B / 2, L / 2); ctx.lineTo(-B / 2, L / 2); ctx.lineTo(-B / 2, -L / 5); ctx.closePath();
+  ctx.fillStyle = '#f76707'; ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.restore();
+  if (!RT.mini || RT.view.scale > 40) {
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    halo(ctx, `${ib.name.replace(' (fictional)', '')} · ${ib.phase}`, sx + 10, sy - 8, '#a54b00');
+  }
+}
+
 function drawTrackAndShip(ctx) {
   const s = app.state;
   const tr = s.track;
@@ -889,6 +928,13 @@ function renderPanel(force = false) {
   $('val-pos').textContent = `${fmtLat(s.lat)} ${fmtLon(s.lon)}`;
   $('val-eta').textContent = s.arrived ? `ATA ${s.arrivalClock}` : `${s.remainNm.toFixed(1)} nm · ${s.eta}`;
   $('val-shipname').textContent = `${s.ship.name.replace(' (fictional)', '')} · ${s.ship.iceClass}`;
+  const ib = s.icebreaker;
+  $('val-ib').textContent = !ib
+    ? (s.icebreakerAvailable ? 'on stand-by (not requested)' : 'not available')
+    : ib.phase === 'DISPATCHED' ? `${ib.name.replace(' (fictional)', '')} dispatched, under way ${ib.readyClock}`
+      : ib.phase === 'TRANSIT' ? `${ib.name.replace(' (fictional)', '')} en route · ${ib.distNm.toFixed(1)} nm · ${ib.stw.toFixed(1)} kn`
+        : ib.phase === 'ESCORT' ? `ESCORT · gap ${fmt(ib.gapNm, 2, ' nm')} · ${ib.stw.toFixed(1)} kn · her RIO ${fmt(ib.rio, 0)} (${ib.cls})`
+          : `released · ${ib.distNm.toFixed(1)} nm`;
 
   // POLARIS
   const p = s.polaris;
@@ -896,7 +942,7 @@ function renderPanel(force = false) {
   $('val-rio').textContent = p.rio.toFixed(1);
   $('val-rio-level').textContent = p.level === 'NORMAL' ? 'Normal operation' : p.level === 'ELEVATED' ? 'Elevated operational risk' : 'Special consideration';
   $('val-rio-sub').textContent = `${p.iceClass}${p.speedLimitKn ? ` · limit ${p.speedLimitKn} kn` : ''}${p.pending ? ` · → ${p.pending}?` : ''}`;
-  $('val-pol-table').textContent = `Table ${p.table}${p.conservative ? ' · conservative' : ''}`;
+  $('val-pol-table').textContent = `Table ${p.table}${p.conservative ? ' · conservative' : ''}${p.escort ? ' · escort channel (1.6.1)' : ''}`;
   const sum = p.terms.reduce((a, t) => a + t.product, 0);
   $('rio-terms').innerHTML = p.terms.map(t => `<tr><td>${esc(t.label)}</td><td>${t.c.toFixed(1)}</td><td>${t.riv > 0 ? '+' : ''}${t.riv}</td><td>${t.product.toFixed(1)}</td></tr>`).join('') +
     `<tr class="sum"><td>RIO</td><td>${p.terms.reduce((a, t) => a + t.c, 0).toFixed(1)}</td><td></td><td>${sum.toFixed(1)}</td></tr>`;
@@ -904,6 +950,8 @@ function renderPanel(force = false) {
   $('val-rio-chart').textContent = pc ? `${pc.rio.toFixed(0)} · ${pc.level}` : '—';
   const la = s.lookahead;
   $('val-rio-ahead').textContent = la?.minRio === null || la?.minRio === undefined ? '—' : `${la.minRio} · ${la.minLevel}${la.obstruction ? ` · ${la.obstruction.type} ${la.obstruction.distNm} nm` : ''}`;
+
+  drawProfile(s);
 
   // Egg
   const io = s.iceOwn;
@@ -1009,6 +1057,194 @@ function renderEggSvg(egg) {
     st.map((x, k) => `<dt>${'abc'[k]}: ${x.c ?? egg.ctText} · ${esc(x.code)} · ${esc(x.form)}</dt><dd>${esc(x.label)}; ${esc(formLabel(x.form).toLowerCase())}</dd>`).join('') +
     (egg.so ? `<dt>So ${esc(egg.so.code)}</dt><dd>trace of ${esc(egg.so.label.toLowerCase())}</dd>` : '') +
     (egg.sd ? `<dt>Sd ${esc(egg.sd.code)}</dt><dd>${esc(egg.sd.label.toLowerCase())} (4th stage)</dd>` : '');
+}
+
+// ============================================================================
+// Route-ahead profile (voyage planning view)
+// ============================================================================
+function drawProfile(s) {
+  const c = $('profile-canvas');
+  const prof = s.profile ?? [];
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const W = c.clientWidth, H = c.clientHeight;
+  if (!W || !H) return;
+  if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+  const g = c.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const css = getComputedStyle(document.documentElement);
+  const ink = css.getPropertyValue('--text-secondary').trim() || '#3f5167';
+  const grid = css.getPropertyValue('--border').trim() || '#c7d3de';
+  g.clearRect(0, 0, W, H);
+  const L = 30, R = 26, T = 8, B = 18;
+  const pw = W - L - R, ph = H - T - B;
+  const dMax = Math.max(1, prof.length ? prof[prof.length - 1].d : 1);
+  const rios = prof.map(p => p.rio).filter(v => v !== null);
+  const rMax = Math.max(10, ...rios), rMin = Math.min(-12, ...rios);
+  const yR = v => T + ph * (rMax - v) / (rMax - rMin);
+  const yV = v => T + ph * (1 - v / 15);
+  const xD = d => L + pw * d / dMax;
+  // Axes and the RIO = 0 / −10 reference lines.
+  g.font = '9px ui-monospace, monospace'; g.fillStyle = ink; g.strokeStyle = grid; g.lineWidth = 1;
+  for (const v of [0, -10]) {
+    g.setLineDash(v === 0 ? [] : [3, 3]);
+    g.beginPath(); g.moveTo(L, yR(v)); g.lineTo(L + pw, yR(v)); g.stroke();
+    g.fillText(String(v), 4, yR(v) + 3);
+  }
+  g.setLineDash([]);
+  g.fillText(`${rMax.toFixed(0)}`, 4, T + 8);
+  const tag = $('val-profile-tag');
+  if (!prof.length) { tag.textContent = '—'; return; }
+  // RIO bars.
+  const bw = Math.max(1, pw / prof.length);
+  for (const p of prof) {
+    if (p.rio === null) continue;
+    const x = xD(p.d), y0 = yR(0), y1 = yR(p.rio);
+    g.fillStyle = LEVEL_COLOR[p.level] + 'cc';
+    g.fillRect(x - bw / 2, Math.min(y0, y1), bw, Math.max(1, Math.abs(y1 - y0)));
+    if (p.p >= 1) { g.fillStyle = `rgba(122, 31, 162, ${0.25 + p.p * 0.2})`; g.fillRect(x - bw / 2, T + ph - 4, bw, 4); }
+  }
+  // Attainable speed line (right axis 0–15 kn).
+  g.strokeStyle = '#1864ab'; g.lineWidth = 1.6;
+  g.beginPath();
+  prof.forEach((p, k) => { const x = xD(p.d), y = yV(p.v); if (k === 0) g.moveTo(x, y); else g.lineTo(x, y); });
+  g.stroke();
+  g.fillStyle = '#1864ab';
+  for (const v of [5, 10, 15]) g.fillText(`${v}`, L + pw + 4, yV(v) + 3);
+  g.fillText('kn', L + pw + 4, H - 4);
+  // Distance axis.
+  g.fillStyle = ink;
+  const step = dMax > 12 ? 5 : dMax > 5 ? 2 : 1;
+  for (let d = 0; d <= dMax + 1e-6; d += step) g.fillText(`${d}`, xD(d) - 3, H - 4);
+  const worst = prof.reduce((m, p) => (p.rio !== null && (m === null || p.rio < m.rio) ? p : m), null);
+  tag.textContent = worst ? `min RIO ${worst.rio.toFixed(0)} @ ${worst.d.toFixed(1)} nm` : '—';
+}
+
+// ============================================================================
+// Timeline events (from the pre-run): click to jump
+// ============================================================================
+const EVENT_RULES = [
+  { re: /^ARRIVED/, cls: 'evt-arrive', label: 'Arrived' },
+  { re: /^HOLD POSITION/, cls: 'evt-hold', label: 'Hold' },
+  { re: /^ICEBREAKER .* (REQUESTED|ON SCENE)|ESCORT (COMMENCED|COMPLETED)|released/, cls: 'evt-ib', label: 'Icebreaker' },
+  { re: /^REROUTE/, cls: 'evt-route', label: 'Re-route' },
+  { re: /^ALARM:|^NO SAFE ROUTE|^BESET/, cls: 'evt-alarm', label: 'Alarm' },
+  { re: /^ALARM: ICE IMPACT|^CAUTION: ICE IMPACT/, cls: 'evt-impact', label: 'Ice impact' }
+];
+function setTimelineEvents(log) {
+  const box = $('slider-events');
+  box.innerHTML = '';
+  const seen = [];
+  const width = Math.max(1, box.clientWidth || dom.slider.clientWidth);
+  const rowsX = [];                                   // last marker x per stacking row (px)
+  for (const l of log) {
+    const rule = EVENT_RULES.find(r => r.re.test(l.text));
+    if (!rule) continue;
+    if (seen.some(e => e.cls === rule.cls && Math.abs(e.t - l.t) < 240)) continue;   // one marker per 4 min per kind
+    seen.push({ t: l.t, cls: rule.cls });
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `slider-evt ${rule.cls}`;
+    const frac = clamp(l.t / app.endS, 0, 1), xPx = frac * width;
+    let row = rowsX.findIndex(x => xPx - x >= 10);   // markers closer than 10 px stack upwards
+    if (row < 0) { row = rowsX.length; rowsX.push(-1e9); }
+    rowsX[row] = xPx;
+    b.style.left = `${frac * 100}%`;
+    b.style.top = `${-row * 9}px`;
+    b.title = `${l.clock} R${l.rule}: ${l.text}`;
+    b.setAttribute('aria-label', `${rule.label} at ${l.clock}: ${l.text}`);
+    b.addEventListener('click', () => { setPlaying(false); scrubTo(l.t + 1); });
+    box.appendChild(b);
+    if (box.children.length >= 60) break;
+  }
+}
+
+// ============================================================================
+// Voyage report export
+// ============================================================================
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: name });
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+const csvCell = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+function exportCsv() {
+  const s = app.state;
+  const rows = [['time_utc', 'rule', 'level', 'command'], ...s.log.map(l => [l.clock, l.rule === 'T' ? 'TRG' : `R${l.rule}`, l.level, l.text])];
+  download(`polaris_log_${fileTag()}.csv`, rows.map(r => r.map(csvCell).join(',')).join('\n') + '\n', 'text/csv');
+}
+function fileTag() {
+  const sc = app.scenario;
+  return `${sc?.no === 'custom' ? 'custom' : `row${sc?.no ?? 0}`}_${app.iceClass.replace(/\s+/g, '')}_${app.state.clock.replace(/:/g, '')}`;
+}
+function exportReport() {
+  const s = app.state, sc = app.scenario, p = s.polaris;
+  const md = [];
+  const esc2 = v => String(v ?? '').replace(/\|/g, '\\|');
+  md.push(`# POLARIS voyage report`, '');
+  md.push(`Synthetic training simulator, not for navigation. Generated ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC.`, '');
+  md.push(`| Item | Value |`, `|---|---|`);
+  md.push(`| Scenario | ${esc2(sc.no === 0 ? 'Baseline (no trigger)' : `${sc.no} · ${sc.text}`)} |`);
+  md.push(`| Triggers | ${esc2(sc.triggers.map(describeTrigger).join('; ') || '—')} (T_sim ${sToHHMM(sc.tsim_s)}) |`);
+  md.push(`| Ship | ${esc2(s.ship.name)} · ice class ${s.ship.iceClass} |`);
+  md.push(`| Report time | ${s.clock} UTC · ${fmtLat(s.lat)} ${fmtLon(s.lon)} · ${s.legName} |`);
+  md.push(`| Status | ${s.status}${s.arrived ? ` · ATA ${s.arrivalClock}` : ` · ${s.remainNm.toFixed(1)} nm to go, ETA ${s.eta}`} |`);
+  md.push(`| Re-routes | ${s.detours} |`);
+  md.push(`| Ice impacts | ${s.impacts.map(i => `${i.id} ${i.severity} ${i.speed} kn`).join(', ') || 'none'} |`);
+  if (s.icebreaker) md.push(`| Icebreaker | ${esc2(s.icebreaker.name)} (${s.icebreaker.cls}) · ${s.icebreaker.phase} |`);
+  md.push('', `## POLARIS at ${s.clock}`, '');
+  md.push(`RIO **${p.rio.toFixed(1)}** — ${p.level} (${p.iceClass}, Table ${p.table}${p.conservative ? ', conservative columns' : ''}${p.escort ? ', icebreaker channel' : ''}).`, '');
+  md.push(`Egg Code (${s.iceOwn.regimeName}): \`${s.iceOwn.egg.text}\``, '');
+  md.push(`| Ice type | C | RIV | C·RIV |`, `|---|---:|---:|---:|`);
+  for (const t of p.terms) md.push(`| ${t.label} | ${t.c.toFixed(1)} | ${t.riv} | ${t.product.toFixed(1)} |`);
+  md.push('', '## Polar Code checks', '', '| Ref | Check | Status | Detail |', '|---|---|---|---|');
+  for (const c of s.polarCode) md.push(`| ${c.ref} | ${esc2(c.text)} | ${c.status} | ${esc2(c.detail)} |`);
+  if (s.traceTsim?.length) {
+    md.push('', `## Decision trace at T_sim (${sToHHMM(sc.tsim_s)})`, '', '| # | Rule | Input | Result | Branch |', '|---|---|---|---|---|');
+    for (const r of s.traceTsim) md.push(`| ${r.map(esc2).join(' | ')} |`);
+  }
+  md.push('', '## ANS command log', '', '| UTC | Rule | Level | Command |', '|---|---|---|---|');
+  for (const l of s.log) md.push(`| ${l.clock} | ${l.rule === 'T' ? 'TRG' : `R${l.rule}`} | ${l.level} | ${esc2(l.text)} |`);
+  download(`polaris_report_${fileTag()}.md`, md.join('\n') + '\n', 'text/markdown');
+}
+
+// ============================================================================
+// Audible alarms (Web Audio, only while playing)
+// ============================================================================
+const sound = { on: false, ctx: null, known: new Set() };
+function beep(freq, n) {
+  const ac = sound.ctx;
+  if (!ac) return;
+  for (let k = 0; k < n; k++) {
+    const t0 = ac.currentTime + k * 0.22;
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'square'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.08, t0 + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.15);
+    o.connect(g).connect(ac.destination); o.start(t0); o.stop(t0 + 0.16);
+  }
+}
+function soundAlarms(s) {
+  const now = new Set(s.alarms.map(a => `${a.code}|${a.level}`));
+  if (sound.on && app.playing) {
+    for (const a of s.alarms) {
+      const k = `${a.code}|${a.level}`;
+      if (sound.known.has(k)) continue;
+      if (a.level === 'ALARM') { beep(880, 3); break; }
+      if (a.level === 'CAUTION') { beep(660, 1); break; }
+    }
+  }
+  sound.known = now;
+}
+function toggleSound() {
+  sound.on = !sound.on;
+  if (sound.on && !sound.ctx) {
+    try { sound.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { sound.on = false; }
+  }
+  sound.ctx?.resume?.();
+  const b = $('btn-sound');
+  b.setAttribute('aria-pressed', String(sound.on));
+  b.textContent = sound.on ? '🔔 Alarms' : '🔕 Alarms';
+  if (sound.on) beep(660, 1);
 }
 
 // ============================================================================
@@ -1229,7 +1465,10 @@ function buildCustomScenario() {
 // Controls
 // ============================================================================
 function setupControls() {
-  dom.play.addEventListener('click', () => setPlaying(!app.playing));
+  dom.play.addEventListener('click', () => { sound.ctx?.resume?.(); setPlaying(!app.playing); });
+  $('btn-sound').addEventListener('click', toggleSound);
+  $('btn-export-md').addEventListener('click', exportReport);
+  $('btn-export-csv').addEventListener('click', exportCsv);
   dom.speedBtns.forEach(b => b.addEventListener('click', () => setSpeed(Number(b.dataset.speed))));
   dom.reset.addEventListener('click', () => { setPlaying(false); scrubTo(0); });
   dom.gotoTsim.addEventListener('click', () => {

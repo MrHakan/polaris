@@ -215,7 +215,7 @@ export function createRadarView(canvas, { world, ice, chart } = {}) {
     const sp = state.ship;
     const targets = state.radar?.targets ?? [];
     const byId = new Map(targets.map(t => [t.id, t]));
-    for (const b of state.bergs ?? []) {
+    for (const b of [...(state.bergs ?? []), ...(state.vessels ?? [])]) {
       const t = byId.get(b.id);
       if (!t || !t.seen?.[band]) continue;
       const dx = b.x - sp.x, dy = b.y - sp.y, R = Math.hypot(dx, dy);
@@ -528,7 +528,7 @@ export function createRadarView(canvas, { world, ice, chart } = {}) {
       if (!t.tracked || !t.pos) continue;
       const b = bergs.get(t.id);
       const so = b ? b.standoffNm + b.len / 2 / NM_M : 0.25;
-      const danger = Number.isFinite(t.cpaNm) && Number.isFinite(t.tcpaMin) && t.cpaNm < so && t.tcpaMin < 30;
+      const danger = Boolean(b) && Number.isFinite(t.cpaNm) && Number.isFinite(t.tcpaMin) && t.cpaNm < so && t.tcpaMin < 30;
       out.push({ t, b, so, danger });
     }
     return out;

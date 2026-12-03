@@ -375,5 +375,20 @@
    }
   ],
   "text": "GNSS compass fails, then the gyro loses its correction (+6°): radar picture rotated against the chart"
+ },
+ {
+  "no": 28,
+  "tsim_s": 0,
+  "tsim": "0600",
+  "triggers": [
+   {
+    "type": "icebreaker",
+    "available": "no"
+   }
+  ],
+  "ship": {
+   "ice_class": "IA"
+  },
+  "text": "Ship with ice class IA and no icebreaker support available"
  }
 ]

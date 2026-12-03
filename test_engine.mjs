@@ -231,12 +231,42 @@ test("heading: GNSS compass failure north of 80° N is a Polar Code alarm", () =
   assert.equal(s.heading.selected, "gyro");
 });
 
-test("ice class IA cannot enter the pack: special consideration → HOLD", () => {
-  const { sim } = runTo({ tsim_s: 0, triggers: [], ship: { ice_class: "IA" } }, 0);
+test("ice class IA: special consideration → icebreaker escort (POLARIS 1.6) → arrives", () => {
+  const sim = createSim(chart, { tsim_s: 0, triggers: [], ship: { ice_class: "IA" } }, { seed: 1 });
+  let s = sim.state, sawEscort = false, escortRio = null;
+  while (!s.arrived && s.t < 7 * 3600) {
+    s = sim.step(60);
+    if (s.status === "ESCORT" && s.polaris.escort) { sawEscort = true; escortRio = s.polaris; }
+  }
+  assert.ok(s.log.some(l => /ICEBREAKER .* REQUESTED/.test(l.text)), "icebreaker requested");
+  assert.ok(s.log.some(l => /ESCORT COMMENCED/.test(l.text)), "escort commenced");
+  assert.ok(sawEscort, "escorted RIO computed from the channel ice");
+  assert.equal(escortRio.level, "NORMAL", "channel ice is normal operation for IA");
+  assert.ok(s.arrived, `arrived (status ${s.status})`);
+  assert.equal(s.impacts.filter(i => i.severity !== "MINOR").length, 0);
+});
+
+test("ice class IA without icebreaker support → HOLD", () => {
+  const sc = scenarios.find(r => r.ship?.ice_class === "IA" && r.triggers.some(t => t.type === "icebreaker" && t.available === "no"));
+  const sim = createSim(chart, sc, { seed: 1 });
   let s = sim.state;
   while (s.status !== "HOLD" && s.t < 4 * 3600) s = sim.step(60);
   assert.equal(s.status, "HOLD");
-  assert.ok(s.lookahead.obstruction?.type === "POLARIS" || /POLARIS|special/i.test(s.alarms.map(a => a.text).join(" ")));
+  assert.ok(s.log.some(l => /NO ICEBREAKER AVAILABLE/.test(l.text)));
+  assert.equal(s.icebreaker, null);
+});
+
+test("channel physics: the escort channel holds less ice and closes with time", () => {
+  const sim = createSim(chart, { tsim_s: 0, triggers: [], ship: { ice_class: "IA" } }, { seed: 1 });
+  let s = sim.state;
+  while (!s.escort && s.t < 4 * 3600) s = sim.step(60);
+  assert.ok(s.escort, "escort reached");
+  s = sim.step(1200);
+  assert.ok(s.channel.length > 20);
+  const fs = s.channel.map(c => c.f);
+  assert.ok(Math.min(...fs) >= 0.45 - 1e-9 && Math.max(...fs) < 0.97);
+  assert.ok(Math.max(...fs) > Math.min(...fs), "older channel has closed more");
+  assert.ok(s.profile.length > 5 && s.profile.every(p => Number.isFinite(p.v)));
 });
 
 test("ice dynamics: offshore wind opens the flaw lead, onshore wind builds pressure", () => {

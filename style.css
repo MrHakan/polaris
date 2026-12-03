@@ -151,6 +151,25 @@ select, input[type="number"], input[type="time"] {
 .rc-val { min-width: 48px; text-align: center; }
 .rc-row input[type="range"] { width: 110px; accent-color: #2b7bb0; }
 
+/* ---------- Timeline events, profile, export, sound ---------- */
+.slider-events { position: absolute; left: 0; right: 0; top: -9px; height: 8px; pointer-events: none; }
+.slider-evt {
+  position: absolute; top: 0; width: 8px; height: 8px; margin-left: -4px; border-radius: 50%; border: 1px solid #fff;
+  padding: 0; cursor: pointer; pointer-events: auto; box-shadow: 0 0 0 1px rgba(0, 0, 0, .25);
+}
+.slider-evt:hover, .slider-evt:focus-visible { transform: scale(1.5); }
+.evt-alarm { background: #e03131; }
+.evt-route { background: #f08c00; }
+.evt-hold { background: #862e9c; }
+.evt-ib { background: #f76707; border-radius: 2px; }
+.evt-arrive { background: #1971c2; }
+.evt-impact { background: #212529; }
+.profile-canvas { display: block; width: 100%; height: 120px; }
+.profile-note { margin: 4px 0 0; font-size: 11px; }
+.log-actions { display: inline-flex; gap: 4px; align-items: center; }
+.sound-toggle { font-size: 12px; padding: 4px 10px; }
+.sound-toggle[aria-pressed="true"] { background: var(--caution-bg); color: var(--caution-text); border-color: var(--caution-border); }
+
 /* ---------- Bridge console (3D bridge camera) ---------- */
 .bridge { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .bridge-frame { position: absolute; left: 0; right: 0; top: 0; bottom: 34%; }
@@ -204,10 +223,12 @@ summary.card-title { cursor: pointer; }
 .status-REDUCED { background: var(--caution-bg); color: var(--caution-text); border-color: var(--caution-border); }
 .status-HOLD, .status-BESET { background: var(--alarm-bg); color: var(--alarm-text); border-color: var(--alarm-border); }
 .status-ARRIVED { background: var(--info-bg); color: var(--info-text); border-color: var(--info-border); }
+.status-ESCORT { background: #fff0e0; color: #a54b00; border-color: #f0a35a; }
 .trigger-badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: #fff1e6; color: #b2440a; border: 1px solid #f2b28a; }
 
 .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; margin: 6px 0 0; }
 .kv-grid div { min-width: 0; }
+.kv-grid .kv-wide { grid-column: 1 / -1; }
 .kv-grid dt { font-size: 11px; color: var(--text-muted); }
 .kv-grid dd { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .kv-grid.compact { margin-top: 6px; }
@@ -282,6 +303,7 @@ summary.card-title { cursor: pointer; }
 .swatch-route { background: linear-gradient(90deg, #0b3d91 50%, #e8590c 50%); }
 .swatch-berg { background: #fff; border-color: #c2255c; }
 .swatch-arpa { background: #2b8a3e; }
+.swatch-ib { background: #f76707; border-color: #a54b00; }
 .swatch-truth { background: repeating-linear-gradient(90deg, #868e96 0 3px, transparent 3px 6px); }
 .swatch-safety { background: #0b3d91; height: 3px; }
 .legend-note { font-size: 11px; color: var(--text-muted); margin: 8px 0 0; }

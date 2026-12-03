@@ -204,7 +204,8 @@ export const RADAR_DET_NM = Object.freeze({
   small:      { X: 6.5,  S: 6.0 },
   medium:     { X: 10.5, S: 10.5 },
   large:      { X: 14.0, S: 14.0 },
-  very_large: { X: 18.0, S: 18.0 }
+  very_large: { X: 18.0, S: 18.0 },
+  vessel:     { X: 12.0, S: 12.0 }      // icebreaker / ship (steel, large RCS)
 });
 // Visual (lookout) detection range in good visibility, daylight (OWN); reduced by swell for small ice:
 // growler/bergy bit × (1 − sea state / 12). The effective range is min(this, visibility).

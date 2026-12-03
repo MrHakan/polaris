@@ -686,6 +686,7 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]), gl.STATIC_DRAW);
     G.snow = buildSnow();
     G.ship = uploadBuilder(buildShip());
+    G.ib = uploadBuilder(buildShip([0.88, 0.36, 0.05]));     // icebreaker: orange hull
     gl.disable(gl.CULL_FACE);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   }
@@ -930,7 +931,7 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
   }
 
   /** Own ship in local metres: bow towards −Z, y up, waterline y = 0. */
-  function buildShip() {
+  function buildShip(hull = [0.62, 0.08, 0.07]) {
     const mb = new MeshBuilder();
     const L = 150, B = 24, T = 8.5, D = 7.5;
     const st = 28;
@@ -941,7 +942,7 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
       return B / 2;
     };
     const keelY = z => { const u = (z + L / 2) / L; return u < 0.12 ? -T + (0.12 - u) / 0.12 * (T * 0.85) : -T; };
-    const red = [0.62, 0.08, 0.07], bottom = [0.33, 0.07, 0.06], black = [0.08, 0.08, 0.09];
+    const red = hull, bottom = [0.33, 0.07, 0.06], black = [0.08, 0.08, 0.09];
     const rows = [D, 1.2, 0.0, -0.6, null];          // deck edge, topside, waterline (boot top), bilge, keel
     const ring = (z) => {
       const hb = halfB(z), ky = keelY(z);
@@ -1508,6 +1509,12 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     {
       const pts = [];
       const bow = [shipMx + Math.sin(hdg) * 75, shipMy + Math.cos(hdg) * 75];
+      // Under escort the icebreaker's channel runs ahead of the bow to her stern.
+      const ib = state.icebreaker;
+      if (ib && ib.phase === "ESCORT" && ib.distNm < 1.5) {
+        const ibS = [ib.x * NM - Math.sin(ib.hdg * DEG) * 55, ib.y * NM - Math.cos(ib.hdg * DEG) * 55];
+        for (let k = 0; k < 5; k++) pts.push([ibS[0] + (bow[0] - ibS[0]) * k / 5, ibS[1] + (bow[1] - ibS[1]) * k / 5]);
+      }
       pts.push(bow, [shipMx, shipMy]);
       const tr = state.track || [];
       let acc = 0, last = [shipMx, shipMy];
@@ -1553,6 +1560,14 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
       for (const [k, m] of bergMeshes) if (!live.has(k) && bergMeshes.size > 64) { freeMesh(m); bergMeshes.delete(k); }
       // own ship
       drawLit(G.ship, [0, 0, 0], rotY(-hdg));
+      // other vessels (icebreaker), scaled from the own-ship mesh by length
+      for (const v of state.vessels || []) {
+        const vx = v.x * NM, vy = v.y * NM;
+        if (Math.hypot(vx - shipMx, vy - shipMy) > maxD) continue;
+        const m = rotY(-(v.hdg ?? 0) * DEG), k = (v.len ?? 150) / 150;
+        for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) m[c * 4 + r] *= k;
+        drawLit(G.ib, rel(vx, vy, 0), m);
+      }
       disableAttribs();
     }
     // Deep-water floor (opaque, below every seabed shallower than 40 m) so translucent water looks the same
@@ -1728,7 +1743,7 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     canvas.removeEventListener("webglcontextlost", onLost);
     canvas.removeEventListener("webglcontextrestored", onRestored);
     if (gl && !gl.isContextLost()) {
-      freeMesh(G.terrain); freeMesh(G.fast); freeMesh(G.ship);
+      freeMesh(G.terrain); freeMesh(G.fast); freeMesh(G.ship); freeMesh(G.ib);
       if (near) freeMesh(near.meshes);
       for (const m of bergMeshes.values()) freeMesh(m);
       for (const k of ["texA", "texB", "texC"]) if (G[k]) gl.deleteTexture(G[k]);
