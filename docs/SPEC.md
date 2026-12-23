@@ -1,23 +1,23 @@
-# POLARIS polar navigation simulator — shared contract (engine ↔ UI ↔ 3D ↔ radar)
+# Polaris: contracts
 
-Plain ES modules, no build step, no dependencies, no network. Runs from `python3 -m http.server` in the repo root
-and the engine also runs headless in Node ≥ 20 (`node run_all.mjs`, `node --test`). Deterministic (seeded PRNG only).
+How the simulation, the interface and the views fit together. Plain ES modules, no build step, no dependencies, no network
+requests. The simulation runs in Node ≥ 20, in the page and in a worker, and is deterministic: a seeded generator is its
+only source of chance, and the wall clock is never read.
 
-| File | Role |
+`sim/` never imports from `app/`. Views read `sim.world`, `sim.ice` and `sim.state` and never write to them.
+
+| Module | Role |
 |---|---|
-| `tables.mjs` | Every lookup table with its source: POLARIS RIV Tables 1.3/1.4, RIO criteria 1.1, speed limits 1.2, Egg Code stage/form codes, WMO colours, iceberg sizes, radar ranges, ice capability, spray icing, Polar Code checks |
-| `eggcode.mjs` | Automatic Egg Code from partial concentrations; POLARIS RIO (observed / conservative / from the Egg alone) |
-| `world.mjs` | Synthetic geography from `chart.json`: land / glacier mask, terrain, bathymetry, distance to land, lat/lon |
-| `ice.mjs` | Ice field: regimes, drift, deformation (ridging, leads, pressure), new-ice growth |
-| `radar.mjs` | X/S-band detection model, clutter, antenna icing, ARPA tracking (engine side, no DOM) |
-| `route.mjs` | A* ice routing + line-of-sight smoothing, polyline helpers |
-| `engine.mjs` | `createSim` — environment, triggers, icebergs, ship, Polar ANS rules R1–R15, state |
-| `ui.mjs`, `index.html`, `style.css` | 2D ice chart (ECDIS-like), panels, scenario picker, custom trigger editor, playback |
-| `view3d.mjs` | 3D view (WebGL1, hand-written, no library) |
-| `radarview.mjs` | Ice-navigation radar PPI (canvas 2D) |
-| `scenarios.json` | Scenario table (T_sim + triggers) |
-| `run_all.mjs` | Headless batch → `out/all_scenarios.{md,csv}` |
-| `test_engine.mjs` | `node --test` |
+| `sim/index.mjs` | Public API |
+| `sim/engine.mjs` | `createSim`: ticks, reset, snapshot and restore. Builds the context `ctx` that the modules below share; `ctx.S` is the mutable state of the run |
+| `sim/rules.mjs`, `polarcode.mjs` | The rule cycle R1–R16 and the Polar Code checks |
+| `sim/regimes.mjs`, `eggcode.mjs`, `tables.mjs` | Egg Codes and RIO per regime, for the ship and per cell; every published table with its source |
+| `sim/ice.mjs` | Ice field: drift, deformation, ridging, leads, pressure, new ice |
+| `sim/ship.mjs`, `performance.mjs`, `bergs.mjs`, `radar.mjs`, `escort.mjs`, `events.mjs` | Own ship, ship capability, glacial ice, sensors, icebreaker and channel, triggers |
+| `sim/planner.mjs`, `route.mjs` | Look-ahead, cost grids and detours; A* and polyline helpers |
+| `sim/state.mjs` | The published state (§3) |
+| `sim/voyage.mjs` | Records a whole passage: samples and keyframes |
+| `sim/world.mjs`, `clock.mjs`, `scenario.mjs`, `constants.mjs`, `journal.mjs`, `util.mjs` | Geography and noise, UTC clock, triggers and scenario rows, tuning parameters, log and alarms, helpers |
 
 ## 1. Coordinates and units
 Engine space is **nautical miles**: `x` east, `y` north, origin = SW corner of the area (`chart.json → width_nm × height_nm`).
@@ -27,18 +27,22 @@ Latitude `world.lat(y)`, longitude `world.lon(x, y)` (local plane at 79.75° N; 
 
 ## 2. Engine API
 ```js
-import { createSim, loadScenarios, TRIGGER_TYPES, ICE_CLASSES, fmtClock } from './engine.mjs';
+import { createSim, loadScenarios, TRIGGER_TYPES, ICE_CLASSES, fmtClock } from './sim/index.mjs';
 const sim = createSim(chart, scenario /* {no?, tsim_s, triggers:[...], ship?:{ice_class}} */, { seed: 1, iceClass: 'PC5' });
 sim.step(dt_s); sim.runUntil(t_s); sim.reset();   // 1 s internal ticks; returns sim.state
+const key = sim.snapshot(); sim.restore(key);     // resume exactly there; structured-cloneable, reusable
 sim.world   // static: nx, ny, cell, N, width, height, land (Uint8 0 sea / 1 rock / 2 glacier), elev (m), depth (m),
             // distLand (nm), glacierFronts, islands, lat(y), lon(x,y), index(x,y), isLand, depthAt, inside
-sim.ice     // live ice field (mutated in place; `ice.version` increments on every change):
+sim.ice     // live ice field (mutated in place; `ice.version` counts the changes since the start, so equal versions of a run mean equal ice):
             // conc (Float32 N*NT, tenths per POLARIS type), ct, hEq (m), ridged (tenths), sail (m),
             // pressure (Uint8 0..3), floe (Uint8 index into FORM_CODES), regime (Uint8 index into ice.regimes),
             // fast (Uint8), ox/oy (material origin of the ice at each cell, nm; < -1e5 = no material),
-            // u/v (drift kn), div/shear (1/h), regimes [{id,name,...}], sample(x,y), concAt(x,y)
+            // u/v (drift kn), div (1/h), regimes [{id,name,...}], sample(x,y), concAt(x,y)
 sim.planPath, sim.plan, sim.ship (ship particulars), sim.clock(t), sim.safetyDepthM
 ```
+`sim/voyage.mjs`: `recordVoyage(chart, scenario, options)` yields `{t, done, sample, keyframe?, log?, arrivalT?, endS?}` once per
+simulated minute, with a keyframe (a snapshot) every 5 min, until 10 min after arrival or the 9 h stop.
+
 `TRIGGER_TYPES = [{type, label, fields:[{key,label,min,max,step,default,options?}]}]` — the UI builds the editor from it.
 
 ## 3. State (`sim.state`, rebuilt after every step)
@@ -62,7 +66,8 @@ radar {bands:{X,S:{seaClutterNm,lossDb,precipFactor,growlerNm,bergyBitNm}}, grow
 heading {selected "gyro"|"gnss", gyroErr, gnssOk, trueHdg, gyro, gnss, speedErrDeg},
 safeSpeed {vSafe, radarNm, visualNm, warnNm, stopNm}, icing {ppr, cls, key, cmh},
 polarCode [{id, ref, text, status "OK"|"CAUTION"|"FAIL"|"N/A", detail}], impacts [{t,id,size,speed,severity,known}],
-speedReasons [], alarms [{level,code,text,t,rule}], log [{t,clock,rule,level,text}],
+speedReasons [], speedLimits {plan, polaris|null, special|null, safe, berg|null, binding: null|"polaris"|"special"|"safe"|"berg"|"hold"|"arrived"} (kn),
+nearestBerg {id, label, outsideNm}|null, holdReason string|null, alarms [{level,code,text,t,rule}], log [{t,clock,rule,level,text}],
 icebreaker {name,cls,x,y,hdg,sog,stw,phase "DISPATCHED"|"TRANSIT"|"ESCORT"|"RELEASED",readyClock,distNm,rio,level,gapNm,path}|null,
 icebreakerAvailable, channel [{x,y,f}] (f = fraction of the ice left in the channel), vessels [{id,size:"vessel",x,y,hdg,len,beam,h}],
 escort (bool), profile [{d (nm ahead), rio, level, v (attainable kn), p (pressure)}],
@@ -70,7 +75,10 @@ triggerActive, fired, traceTsim [[step, rule, input, result, branch]] | null, ar
 ```
 Egg object: `{ct, ctText "9+", iceFree, openWater, fast, stages:[{code "1.", label, c, cRaw, form, typeKeys}], so, sd, sdC, text}`.
 
-## 4. Rules (Polar ANS) — every 10 s, or at once after an event
+## 4. Rules (Polar ANS), every 10 s or at once after an event
+One function per rule in `sim/rules.mjs` (R16 in `sim/escort.mjs`). They run in the order of `SEQUENCE`: R1 R2 R3 R14 R13 R11 R12 R6
+R7 R8 R9 R16 R5 R4 R10. Each may read what earlier rules left on the cycle object `c`.
+
 | Rule | What |
 |---|---|
 | R1 | Ice regime encountered (cells within 0.5 nm) → automatic Egg Code |
@@ -90,11 +98,32 @@ Egg object: `{ct, ctText "9+", iceFree, openWater, fast, stages:[{code "1.", lab
 | R15 | Arrival within 0.3 nm of WP Last |
 | R16 | Icebreaker escort (POLARIS 1.6): request on no-route / beset, transit, on-scene escort route (icebreaker capability), gap control 0.4 nm, channel ice for the escorted RIO (1.6.1), icebreaker RIO (1.6.2/1.6.3), release |
 
-## 5. Views
-`view3d.mjs`: `createView3D(canvas, {world, ice, chart})` → `{render(state), resize(), setCamera(mode), setViewShift(ndc), dispose()}`
-(`setViewShift` = vertical lens shift; the UI lifts the picture by 0.34 NDC while the bridge console covers the lower third).
-Bridge console (UI): in the 3D tab with the bridge camera, a second radar view and the chart renderer draw into the console
-monitors (`#mini-radar`, `#mini-ecdis`); clicking a monitor selects the chart (following the ship) or radar tab.
-`radarview.mjs`: `createRadarView(canvas, {world, ice, chart})` → `{render(state, nowMs), resize(), setRange(nm),
-setBand('auto'|'X'|'S'), setOrientation('north'|'head'), setGain(0..1), setSea(0..1), setRain(0..1), setIceMode(bool|null), dispose()}`.
-Both read `sim.world` / `sim.ice` / `sim.state` only (never mutate) and draw only while visible.
+## 5. Interface
+**Model** (`app/model.mjs`). `createModel(chart, rows)` owns the scenario, the live `sim`/`state`, the recorded `voyage`
+`{samples, keyframes, t, done, endS, arrivalT, log}` and playback. `load(scenario, {iceClass, at})`, `seek(t)`,
+`setPlaying(on)`, `setSpeed(x)`, `advance(now)` once per frame. Events: `load`, `state {jump}`, `voyage`, `play`, `wait`.
+`seek` restores the last keyframe before `t` and steps the rest. If `t` has not been recorded yet, it waits for the recorder
+(`model.waiting`) instead of blocking the page.
+
+**Recorder** (`app/recorder.mjs`, `recorder.worker.mjs`). Runs `recordVoyage` in a module worker and transfers keyframe
+buffers; without workers it takes 22 ms slices on the main thread. The ice material (about 1 MB) is posted once per version.
+
+**Words** (`app/order.mjs`). `readOrder(state)` → `{badge, tone, headline, why, next}`; `triggerText(trigger)`;
+`voyageEvents(log)`. Pure functions, tested in `test/words.test.mjs`.
+
+**Palettes.** `data-light="day|dusk|night"` on `<html>` switches the tokens in `app/css/tokens.css`. The chart canvas takes its
+colours from `LIGHT` in `app/views/chart-raster.mjs`, which washes the standard WMO colours without changing their hue.
+Magenta always means where this ship is going: route, ordered speed, playhead, and the controls that move her.
+
+## 6. Views
+- `views/chart.mjs`: `createChart(model)` → `{frame(), mini(canvas, rangeNm), follow(rangeNm), setMode(mode), refresh()}`. Raster layers in
+  `chart-raster.mjs`, vector lines in `contour.mjs`.
+- `views/radar.mjs`: controls and settings shared by the radar tab and the bridge monitor; the PPI itself is
+  `ppi.mjs`: `createRadarView(canvas, {world, ice})` → `{render(state, nowMs), setRange, setBand, setOrientation, setGain, setSea, setRain, setIceMode, dispose}`.
+- `views/outside.mjs`: cameras and the bridge console. The scene is `scene/scene3d.mjs`: `createView3D(canvas, {world, ice, chart})` →
+  `{render(state), resize(), setCamera("chase"|"bridge"|"orbit"|"top"), setViewShift(ndc), dispose()}`. `setViewShift` lifts the
+  picture while the console covers the lower third.
+
+## 7. Links
+`?sc=<row>` or `?custom=<json>`, `class=<ice class>`, `t=<seconds after 06:00>`, `tab=chart|radar|3d`, `cam=chase|bridge|orbit|top`,
+`mode=chart|ct|sod|rio|natural`.

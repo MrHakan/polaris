@@ -51,11 +51,18 @@ export function equivalentThickness(conc, ridgedTenths, sailM, formCode = "X", o
   return c * c * c * hMean * (FORM_RESIST[formCode] ?? 0.5) + c * ridge;
 }
 
+const initialCache = new WeakMap();
+
 /**
- * @param world  from buildWorld
- * @param chart  chart.json (regimes, ...)
+ * Everything about the ice that follows from the chart alone: initial material fields, fast ice, the solid
+ * boundary with its normals, and the mesoscale wind pattern. Built once per chart and shared by every run.
  */
-export function createIceField(world, chart) {
+function initialIce(world, chart) {
+  if (!initialCache.has(chart)) initialCache.set(chart, buildInitialIce(world, chart));
+  return initialCache.get(chart);
+}
+
+function buildInitialIce(world, chart) {
   const { nx, ny, cell, N, land } = world;
   const regimes = (chart.regimes ?? []).map((r, i) => ({ ...r, idx: i }));
 
@@ -159,8 +166,6 @@ export function createIceField(world, chart) {
     sail0[i] = sail * (0.8 + 0.4 * rn);
   }
 
-  const pristine = { c0: c0.slice(), floe0: floe0.slice(), regime0: regime0.slice(), ridge0: ridge0.slice(), sail0: sail0.slice() };
-
   // Solid = land or fast ice: no drift, no material source.
   const solid = new Uint8Array(N);
   for (let i = 0; i < N; i++) solid[i] = land[i] || fast[i] ? 1 : 0;
@@ -177,13 +182,35 @@ export function createIceField(world, chart) {
     if (g > 0) { nxs[i] = gx / g; nys[i] = gy / g; }
   }
 
+  // Static mesoscale wind variation fields (direction ±6°, speed ±8 % over ~10 nm), computed once.
+  const windDirN = new Float32Array(N), windSpdN = new Float32Array(N);
+  for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+    const x = (ix + 0.5) * cell, y = (iy + 0.5) * cell, i = iy * nx + ix;
+    windDirN[i] = (fbm(x / 11, y / 11, 2101, 2) - 0.5) * 12 * DEG;
+    windSpdN[i] = 1 + (fbm(x / 10, y / 10, 2203, 2) - 0.5) * 0.16;
+  }
+
+  return { regimes, fast, solid, distSolid, nxs, nys, windDirN, windSpdN, pristine: { c0, floe0, regime0, ridge0, sail0 } };
+}
+
+/**
+ * @param world  from buildWorld
+ * @param chart  chart.json (regimes, …)
+ */
+export function createIceField(world, chart) {
+  const { nx, ny, cell, N, land } = world;
+  const { regimes, fast, solid, distSolid, nxs, nys, windDirN, windSpdN, pristine } = initialIce(world, chart);
+  // Material fields of this run (an ice-chart update rewrites them).
+  const c0 = pristine.c0.slice(), floe0 = pristine.floe0.slice(), regime0 = pristine.regime0.slice();
+  const ridge0 = pristine.ridge0.slice(), sail0 = pristine.sail0.slice();
+
   // ---------------------------------------------------------------------------------------------------
   // Dynamic state
   // ---------------------------------------------------------------------------------------------------
   const ox = new Float32Array(N), oy = new Float32Array(N);
   const lnJ = new Float32Array(N), newIce = new Float32Array(N), ridgeAdd = new Float32Array(N);
   const regime = new Uint8Array(N);
-  const u = new Float32Array(N), v = new Float32Array(N), div = new Float32Array(N), shear = new Float32Array(N);
+  const u = new Float32Array(N), v = new Float32Array(N), div = new Float32Array(N);
   // Derived
   const conc = new Float32Array(N * NT), ct = new Float32Array(N), hEq = new Float32Array(N);
   const ridged = new Float32Array(N), sail = new Float32Array(N), pressure = new Uint8Array(N), floe = new Uint8Array(N);
@@ -194,10 +221,10 @@ export function createIceField(world, chart) {
   const field = {
     nx, ny, cell, N, world, regimes, fast, solid, distSolid,
     c0, floe0, regime0, ridge0, sail0,
-    ox, oy, lnJ, newIce, ridgeAdd, regime, u, v, div, shear,
+    ox, oy, lnJ, newIce, ridgeAdd, regime, u, v, div,
     conc, ct, hEq, ridged, sail, pressure, floe,
     version: 0, t: 0, lastStepT: -Infinity,
-    reset, step, derive, sample, concAt, regimeStats, applyIntrusion, velocityAt, materialAt
+    reset, step, sample, concAt, regimeStats, applyIntrusion, snapshot, restore
   };
 
   function reset() {
@@ -207,11 +234,41 @@ export function createIceField(world, chart) {
       const i = iy * nx + ix;
       ox[i] = (ix + 0.5) * cell; oy[i] = (iy + 0.5) * cell;
     }
-    lnJ.fill(0); newIce.fill(0); ridgeAdd.fill(0); u.fill(0); v.fill(0); div.fill(0); shear.fill(0);
+    lnJ.fill(0); newIce.fill(0); ridgeAdd.fill(0); u.fill(0); v.fill(0); div.fill(0);
     regime.set(regime0);
     field.t = 0; field.lastStepT = -Infinity;
-    derive(-15);
-    field.version++;
+    material = { id: 0 };
+    matValid = false;
+    derive();
+    field.version = 1;
+  }
+
+  // The material fields change only when an ice-chart update rewrites them, so snapshots share one copy per edit.
+  let material = { id: 0 };
+  function materialCopy() {
+    if (!material.c0) material = { id: material.id, c0: c0.slice(), floe0: floe0.slice(), regime0: regime0.slice(), ridge0: ridge0.slice(), sail0: sail0.slice() };
+    return material;
+  }
+
+  function snapshot() {
+    return {
+      t: field.t, lastStepT: field.lastStepT, version: field.version, material: materialCopy(),
+      ox: ox.slice(), oy: oy.slice(), lnJ: lnJ.slice(), newIce: newIce.slice(), ridgeAdd: ridgeAdd.slice(),
+      regime: regime.slice(), u: u.slice(), v: v.slice(), div: div.slice()
+    };
+  }
+
+  function restore(s) {
+    if (s.material.id !== material.id) {
+      const m = s.material;
+      c0.set(m.c0); floe0.set(m.floe0); regime0.set(m.regime0); ridge0.set(m.ridge0); sail0.set(m.sail0);
+      material = m;
+    }
+    ox.set(s.ox); oy.set(s.oy); lnJ.set(s.lnJ); newIce.set(s.newIce); ridgeAdd.set(s.ridgeAdd);
+    regime.set(s.regime); u.set(s.u); v.set(s.v); div.set(s.div);
+    field.t = s.t; field.lastStepT = s.lastStepT; field.version = s.version;
+    matValid = false;
+    derive();
   }
 
   function blurSeaFluid(src, out) {
@@ -263,12 +320,17 @@ export function createIceField(world, chart) {
   // Drift field
   // ---------------------------------------------------------------------------------------------------
   const cBlur = new Float32Array(N), tu = new Float32Array(N), tv = new Float32Array(N), tb = new Float32Array(N);
-  // Static mesoscale wind variation fields (direction ±6°, speed ±8 % over ~10 nm), computed once.
-  const windDirN = new Float32Array(N), windSpdN = new Float32Array(N);
-  for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
-    const x = (ix + 0.5) * cell, y = (iy + 0.5) * cell, i = iy * nx + ix;
-    windDirN[i] = (fbm(x / 11, y / 11, 2101, 2) - 0.5) * 12 * DEG;
-    windSpdN[i] = 1 + (fbm(x / 10, y / 10, 2203, 2) - 0.5) * 0.16;
+  // Free-drift direction (wind + mesoscale variation + turning angle) per cell, cached per wind direction.
+  const driftSin = new Float64Array(N), driftCos = new Float64Array(N);
+  let driftFor = NaN;
+  function driftDirections(windDir) {
+    if (windDir === driftFor) return;
+    const wTo = (windDir + 180) * DEG;
+    for (let i = 0; i < N; i++) {
+      const dir = wTo + windDirN[i] + TURN_DEG * DEG;           // clockwise turn = to the right
+      driftSin[i] = Math.sin(dir); driftCos[i] = Math.cos(dir);
+    }
+    driftFor = windDir;
   }
 
   // Separable box blur of a field over sea cells (radius r cells), result in `out`.
@@ -300,19 +362,18 @@ export function createIceField(world, chart) {
   }
 
   function velocityField(env) {
-    const wTo = (env.windDir + 180) * DEG, W = env.windKn;
+    const W = env.windKn;
+    driftDirections(env.windDir);
     const cu = env.currentKn * Math.sin(env.currentDir * DEG), cv = env.currentKn * Math.cos(env.currentDir * DEG);
     blurSea(ct, cBlur, 3);
-    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
-      const i = iy * nx + ix;
+    for (let i = 0; i < N; i++) {
       if (solid[i]) { u[i] = 0; v[i] = 0; continue; }
-      const nd = windDirN[i], ns = windSpdN[i];
+      const ns = windSpdN[i];
       // Compact pack drifts slower (internal stress), from the regionally smoothed concentration.
       const c = Math.min(cBlur[i], 10) / 10;
       const alpha = WIND_FACTOR * (1 - 0.35 * c * c * c * c);
-      const dir = wTo + nd + TURN_DEG * DEG;           // clockwise turn = to the right
-      u[i] = W * ns * alpha * Math.sin(dir) + cu;
-      v[i] = W * ns * alpha * Math.cos(dir) + cv;
+      u[i] = W * ns * alpha * driftSin[i] + cu;
+      v[i] = W * ns * alpha * driftCos[i] + cv;
     }
     // Coherent pack: two smoothing passes (internal stress transmits motion), then the solid-boundary condition.
     for (let pass = 0; pass < 2; pass++) {
@@ -331,20 +392,17 @@ export function createIceField(world, chart) {
       const damp = 0.35 + 0.65 * s;
       u[i] = uu * damp; v[i] = vv * damp;
     }
-    // Divergence & shear (1/h): kn / nm.
+    // Divergence (1/h): kn / nm.
     for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
       const i = iy * nx + ix;
-      if (solid[i]) { div[i] = 0; shear[i] = 0; continue; }
+      if (solid[i]) { div[i] = 0; continue; }
       const iL = solid[i - 1] || ix === 0 ? i : i - 1, iR = ix === nx - 1 || solid[i + 1] ? i : i + 1;
       const iD = iy === 0 || solid[i - nx] ? i : i - nx, iU = iy === ny - 1 || solid[i + nx] ? i : i + nx;
       // One-sided towards a solid boundary uses the boundary velocity 0 (it is a wall).
       const uL = ix > 0 && solid[i - 1] ? 0 : u[iL], uR = ix < nx - 1 && solid[i + 1] ? 0 : u[iR];
       const vD = iy > 0 && solid[i - nx] ? 0 : v[iD], vU = iy < ny - 1 && solid[i + nx] ? 0 : v[iU];
       const dxs = (ix > 0 && ix < nx - 1 ? 2 : 1) * cell, dys = (iy > 0 && iy < ny - 1 ? 2 : 1) * cell;
-      const dudx = (uR - uL) / dxs, dvdy = (vU - vD) / dys;
-      const dudy = (u[iU] - u[iD]) / dys, dvdx = (v[iR] - v[iL]) / dxs;
-      div[i] = dudx + dvdy;
-      shear[i] = Math.hypot(dudx - dvdy, dudy + dvdx);
+      div[i] = (uR - uL) / dxs + (vU - vD) / dys;
     }
   }
 
@@ -352,11 +410,22 @@ export function createIceField(world, chart) {
   // Step
   // ---------------------------------------------------------------------------------------------------
   const tmpC = new Float32Array(NT);
+  const expJ = new Float64Array(N);
+  // Initial-ice sample at each cell's origin: partial concentrations and their sum. Valid until the origins move
+  // or the material is rewritten; step() fills it and derive() reads it again.
+  const mat = new Float32Array(N * NT), matCt = new Float64Array(N);
+  let matValid = false;
+  function sampleMaterial(i) {
+    const tot = matCt[i] = materialAt(ox[i], oy[i], tmpC), o = i * NT;
+    for (let k = 0; k < NT; k++) mat[o + k] = tmpC[k];
+    return tot;
+  }
 
   function step(dtS, env) {
     field.t += dtS;
     velocityField(env);
     const dth = dtS / 3600;
+    for (let i = 0; i < N; i++) if (!solid[i]) expJ[i] = Math.exp(lnJ[i]);
     for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
       const i = iy * nx + ix;
       if (solid[i]) { tox[i] = ox[i]; toy[i] = oy[i]; tlnJ[i] = lnJ[i]; tnew[i] = newIce[i]; tridge[i] = ridgeAdd[i]; treg[i] = regime[i]; continue; }
@@ -374,7 +443,7 @@ export function createIceField(world, chart) {
         sr += w * ridgeAdd[j];
         if (w > bestW) { bestW = w; reg = regime[j]; }
         if (!(ox[j] > NO_ORIGIN / 2)) continue; // open water with no ice material
-        wv += w; sx += w * ox[j]; sy += w * oy[j]; m += w * Math.exp(lnJ[j]);
+        wv += w; sx += w * ox[j]; sy += w * oy[j]; m += w * expJ[j];
       }
       if (wv > 1e-6) {
         tox[i] = sx / wv; toy[i] = sy / wv; tlnJ[i] = Math.log(Math.max(m, 1e-6));
@@ -392,7 +461,7 @@ export function createIceField(world, chart) {
       const d = div[i] * dth;
       lnJ[i] = clamp(lnJ[i] - d, -6, 3);
       newIce[i] *= Math.exp(-d);
-      const ct0 = materialAt(ox[i], oy[i], tmpC);
+      const ct0 = sampleMaterial(i);
       let base = ct0 * Math.exp(lnJ[i]);
       let total = base + newIce[i];
       if (total > 10) {
@@ -415,7 +484,8 @@ export function createIceField(world, chart) {
         newIce[i] += (10 - total) * freeze * sh * sh;
       }
     }
-    derive(env.airC);
+    matValid = true;
+    derive();
     field.lastStepT = field.t;
     field.version++;
   }
@@ -435,10 +505,10 @@ export function createIceField(world, chart) {
         floe[i] = FORM_INDEX["8"];
         ridged[i] = ridge0[i]; sail[i] = sail0[i];
       } else {
-        const ct0 = materialAt(ox[i], oy[i], tmpC);
+        const ct0 = matValid ? matCt[i] : sampleMaterial(i);
         const J = Math.exp(lnJ[i]);
         tot = 0;
-        for (let k = 0; k < NT; k++) { const c = tmpC[k] * J; conc[o + k] = c; tot += c; }
+        for (let k = 0; k < NT; k++) { const c = mat[o + k] * J; conc[o + k] = c; tot += c; }
         conc[o + TYPE_INDEX.new] += newIce[i];
         tot += newIce[i];
         if (tot > 10) {                          // numerical overshoot guard
@@ -498,45 +568,40 @@ export function createIceField(world, chart) {
     };
   }
 
-  function velocityAt(x, y) { return { u: bil(u, x, y), v: bil(v, x, y) }; }
-
   /** Area-weighted statistics per regime (for the automatic Egg Codes). */
   function regimeStats() {
-    const R = regimes.length;
-    const acc = regimes.map(r => ({
-      idx: r.idx, id: r.id, name: r.name, fast: Boolean(r.fast), n: 0, conc: new Float64Array(NT),
-      formW: ICE_TYPES.map(() => ({})), sx: 0, sy: 0, ridged: 0, sail: 0, pressureMax: 0, pressureN: 0
-    }));
+    const R = regimes.length, NF = FORM_CODES.length;
+    const n = new Uint32Array(R), pressureMax = new Uint8Array(R), pressureN = new Uint32Array(R);
+    const sx = new Float64Array(R), sy = new Float64Array(R), sRidged = new Float64Array(R), sSail = new Float64Array(R);
+    const sConc = new Float64Array(R * NT), formW = new Float64Array(R * NT * NF);
     for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
-      const i = iy * nx + ix;
-      const r = regime[i];
+      const i = iy * nx + ix, r = regime[i];
       if (land[i] || r >= R) continue;
-      const a = acc[r];
-      a.n++;
-      a.sx += (ix + 0.5) * cell; a.sy += (iy + 0.5) * cell;
-      const fcode = FORM_CODES[floe[i]].code;
+      n[r]++;
+      sx[r] += (ix + 0.5) * cell; sy[r] += (iy + 0.5) * cell;
+      const f0 = fast[i] ? FORM_INDEX["8"] : floe[i];
       for (let k = 0; k < NT; k++) {
         const c = conc[i * NT + k];
         if (!c) continue;
-        a.conc[k] += c;
+        sConc[r * NT + k] += c;
         // New ice is never given a floe size; grey ice in leads forms cakes.
-        const f = k === TYPE_INDEX.new ? "X" : (fast[i] ? "8" : fcode === "X" && k <= TYPE_INDEX.gw ? "2" : fcode);
-        a.formW[k][f] = (a.formW[k][f] ?? 0) + c;
+        const f = k === TYPE_INDEX.new ? FORM_INDEX.X : f0 === FORM_INDEX.X && k <= TYPE_INDEX.gw ? FORM_INDEX["2"] : f0;
+        formW[(r * NT + k) * NF + f] += c;
       }
-      a.ridged += ridged[i]; a.sail += sail[i];
-      if (pressure[i] > 0) { a.pressureN++; a.pressureMax = Math.max(a.pressureMax, pressure[i]); }
+      sRidged[r] += ridged[i]; sSail[r] += sail[i];
+      if (pressure[i] > 0) { pressureN[r]++; if (pressure[i] > pressureMax[r]) pressureMax[r] = pressure[i]; }
     }
-    return acc.filter(a => a.n > 0).map(a => {
-      const forms = {};
+    return regimes.filter(r => n[r.idx] > 0).map(({ idx, id, name, fast: isFast }) => {
+      const cells = n[idx], forms = {};
       ICE_TYPES.forEach((t, k) => {
-        let best = null, bw = 0;
-        for (const [f, w] of Object.entries(a.formW[k])) if (w > bw) { bw = w; best = f; }
-        if (best !== null) forms[t.key] = best;
+        let best = -1, bw = 0;
+        for (let f = 0; f < NF; f++) { const w = formW[(idx * NT + k) * NF + f]; if (w > bw) { bw = w; best = f; } }
+        if (best >= 0) forms[t.key] = FORM_CODES[best].code;
       });
       return {
-        idx: a.idx, id: a.id, name: a.name, fast: a.fast, cells: a.n, areaNm2: a.n * cell * cell,
-        cx: a.sx / a.n, cy: a.sy / a.n, conc: Array.from(a.conc, c => c / a.n), forms,
-        ridged: a.ridged / a.n, sail: a.sail / a.n, pressureMax: a.pressureMax, pressureFrac: a.pressureN / a.n
+        idx, id, name, fast: Boolean(isFast), cells, areaNm2: cells * cell * cell, cx: sx[idx] / cells, cy: sy[idx] / cells,
+        conc: Array.from(sConc.subarray(idx * NT, (idx + 1) * NT), c => c / cells), forms,
+        ridged: sRidged[idx] / cells, sail: sSail[idx] / cells, pressureMax: pressureMax[idx], pressureFrac: pressureN[idx] / cells
       };
     });
   }
@@ -579,6 +644,8 @@ export function createIceField(world, chart) {
       if (lnJ[i] < 0) lnJ[i] = 0;
       n++;
     }
+    material = { id: material.id + 1 };
+    matValid = false;
     derive();
     field.version++;
     return n;

@@ -39,15 +39,17 @@ export function fbm(x, y, seed = 0, octaves = 4) {
   return sum / norm;
 }
 
+/** Seeded generator in [0, 1). `rng.state` can be read and written, so a run can be snapshotted and resumed. */
 export function makeRng(seed) {
   let s = (seed >>> 0) || 1;
-  return () => {
+  const rng = () => {
     s = (s + 0x6d2b79f5) >>> 0;
     let t = s;
     t = Math.imul(t ^ (t >>> 15), t | 1);
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+  return Object.defineProperty(rng, "state", { get: () => s, set: v => { s = v >>> 0; } });
 }
 
 // ---------------------------------------------------------------------------------------------------------

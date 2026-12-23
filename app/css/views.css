@@ -1,0 +1,75 @@
+/* views.css — chart, radar, 3D and the bridge console. */
+
+.panel-view { position: absolute; inset: 0; }
+.panel-view > canvas { width: 100%; height: 100%; touch-action: none; }
+.chart { display: flex; flex-direction: column; }
+.chart-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; padding: 7px 8px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.chart-sheet { position: relative; flex: 1; min-height: 0; }
+.chart-sheet canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+.chart-sheet canvas:active { cursor: grabbing; } .chart-sheet canvas:focus-visible { outline-offset: -3px; }
+.tool-group { display: flex; gap: 6px; }
+.chart-bar .tool { background: var(--paper); min-height: 30px; }
+.chart-bar .tool:hover { border-color: var(--ink-3); } .chart-bar .tool[aria-pressed="true"] { background: var(--ink); }
+.tool-select { padding: 0; } .tool-select select { border: 0; background: none; min-height: 28px; max-width: 190px; }
+.tool-select option { background: var(--paper); }
+.menu { position: relative; z-index: 4; }
+.menu-body { position: absolute; right: 0; top: calc(100% + 5px); width: 236px; padding: 7px; display: grid; background: var(--paper); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); }
+.menu-body label { display: flex; gap: 9px; align-items: center; padding: 5px 7px; border-radius: 3px; }
+.menu-body label:hover { background: var(--panel); }
+.key.long { order: 3; flex-basis: 100%; }
+.key { display: flex; flex-wrap: wrap; gap: 3px 13px; font-size: 11.5px; color: var(--ink-2); }
+.key li { display: inline-flex; align-items: center; gap: 6px; }
+.key i { width: 15px; height: 11px; border-radius: 1px; border: 1px solid var(--ink-3); }
+.readout { position: absolute; left: 40px; bottom: 40px; max-width: min(440px, calc(100% - 80px)); padding: 7px 11px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--r); font-size: 12px; line-height: 1.5; white-space: pre-line; pointer-events: none; }
+#view-3d .tools { position: absolute; top: 12px; left: 12px; z-index: 3; }
+
+.view-msg { position: absolute; inset: 50% auto auto 50%; translate: -50% -50%; max-width: 44ch; padding: 14px 18px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--r); }
+.busy { position: absolute; inset: auto 0 74px; display: grid; place-items: center; pointer-events: none; z-index: 6; }
+.busy span { padding: 8px 16px; border-radius: 20px; background: var(--ink); color: var(--paper); }
+.to-bridge { position: absolute; left: 50%; translate: -50% 0; bottom: 44px; z-index: 4; background: var(--mag); color: var(--mag-ink); border-color: var(--mag); }
+.to-bridge:hover { background: var(--mag); border-color: var(--ink); }
+
+/* The radar is a dark-room instrument in every palette. */
+.radar { display: flex; flex-direction: column; background: #050b09; color: #a9c9ba; }
+.radar > canvas { flex: 1; min-height: 0; height: auto; }
+.radar-controls { display: flex; flex-wrap: wrap; gap: 8px 20px; padding: 9px 14px; border-top: 1px solid #1d312a; background: #0b1512; font-size: 12px; }
+.rc { display: inline-flex; align-items: center; gap: 8px; } .rc > span:first-child { color: #7f9e90; }
+.rc output { min-width: 46px; text-align: center; color: #dff0e6; }
+.radar .seg, .radar .tool { background: #101d18; border-color: #2a443a; color: #a9c9ba; } .radar .seg button { color: #a9c9ba; min-height: 28px; }
+.radar .seg button + button { border-color: #2a443a; }
+.radar .seg button:hover, .radar .tool:hover { background: #1a2d26; color: #e6f5ec; }
+.radar .seg button[aria-pressed="true"] { background: #a9c9ba; color: #07110d; }
+.radar .tool { min-height: 28px; min-width: 30px; }
+.radar input[type="range"] { width: 92px; accent-color: #a9c9ba; }
+
+/* Bridge console: enamel desk, two monitors that open their view, a conning display between them. */
+.bridge { position: absolute; inset: 0; pointer-events: none; }
+.bridge-frame { position: absolute; inset: 0 0 34%; border-top: 26px solid #1a2420; }
+.bridge-frame i { position: absolute; inset: 0 auto 0 33%; width: 13px; translate: -50% 0; background: linear-gradient(90deg, #131b18, #3a4a43 42%, #1a2420); }
+.bridge-frame i + i { left: 67%; }
+.bridge-console {
+  position: absolute; inset: auto 0 0; height: 34%; min-height: 176px; display: grid; grid-template-columns: minmax(0, 1fr) 190px minmax(0, 1fr); gap: 18px; padding: 16px 26px 10px;
+  pointer-events: auto; background: linear-gradient(#a7bcaf, #8fa598 14%, #7b9385); border-top: 5px solid #c6d6cb; box-shadow: 0 -14px 30px #00000059;
+}
+:root[data-light="dusk"] .bridge-console { background: linear-gradient(#4a5f55, #3c4f46 14%, #32433b); border-color: #5f776b; }
+:root[data-light="night"] .bridge-console { background: linear-gradient(#17211d, #111a16 14%, #0d1411); border-color: #22302a; }
+.monitor { display: flex; flex-direction: column; gap: 6px; min-width: 0; min-height: 0; padding: 0; border: 0; background: none; }
+.monitor .screen { flex: 1; min-height: 0; border: 7px solid #22302a; border-radius: 7px; overflow: hidden; background: #050b09; box-shadow: 0 2px 0 #ffffff40, inset 0 0 0 1px #000; }
+.monitor canvas { width: 100%; height: 100%; }
+.monitor:hover .screen, .monitor:focus-visible .screen { border-color: var(--mag); }
+.monitor:focus-visible { outline: none; }
+.monitor-label { font-size: 11px; color: #14221c; } :root:is([data-light="dusk"], [data-light="night"]) .monitor-label { color: #a9bdb1; }
+.conning { align-self: stretch; margin-bottom: 23px; padding: 9px 12px; display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; align-content: space-evenly; border: 7px solid #22302a; border-radius: 7px; background: #050b09; color: #dff0e6; font-size: 12px; box-shadow: 0 2px 0 #ffffff40; overflow: hidden; }
+.conning dt { color: #7f9e90; } .conning dd { text-align: right; white-space: nowrap; }
+
+.view { container-type: inline-size; }
+@container (max-width: 950px) { .chart .key { order: 3; flex-basis: 100%; } }
+@media (max-width: 860px) {
+  .chart-bar { padding: 6px; } .chart-bar .tool { min-height: 36px; padding: 0 9px; } .chart .key { gap: 12px; font-size: 11px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; white-space: nowrap; }
+  #zoom-in, #zoom-out, .chart-bar .wide { display: none; } .chart-bar { gap: 6px; flex-wrap: wrap; } .tool-group:last-child { flex: 1; } .tool-select { flex: 1; min-width: 0; } .tool-select select { width: 100%; }
+  .menu-body label { padding: 9px 7px; }
+  .readout { left: 34px; bottom: 34px; font-size: 11px; }
+  .radar-controls { gap: 8px 12px; max-height: 42%; overflow-y: auto; }
+  .bridge-console { grid-template-columns: 1fr 1fr; gap: 10px; padding: 10px 10px 6px; min-height: 150px; } .conning { display: none; }
+  .bridge-frame { border-top-width: 14px; } .bridge-frame i { width: 8px; }
+}

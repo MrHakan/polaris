@@ -1,4 +1,4 @@
-// radarview.mjs — ice-navigation radar PPI (canvas 2D, no libraries). Reads sim.world / sim.ice / sim.state only.
+// ppi.mjs — ice-navigation radar PPI (canvas 2D, no libraries). Reads sim.world / sim.ice / sim.state only.
 //
 //   const rv = createRadarView(canvas, { world, ice, chart });
 //   rv.render(state, performance.now());   // from requestAnimationFrame while visible
@@ -16,8 +16,10 @@
 //   reference error: echoes are sampled at true bearing β − bias, so with a faulty gyro the whole picture is
 //   rotated against the ENC coastline overlay. Ice mode = scan-to-scan averaging (smoother, longer persistence).
 
-import { RADAR_BANDS, FORM_CODES, FORM_FLOE_M, NT, RADAR_ANTENNA_M } from "./tables.mjs";
-import { valueNoise } from "./world.mjs";
+import { RADAR_BANDS, FORM_CODES, FORM_FLOE_M, NT, RADAR_ANTENNA_M } from "../../sim/tables.mjs";
+import { valueNoise } from "../../sim/world.mjs";
+import { pointAlong } from "../../sim/route.mjs";
+import { coastline } from "./contour.mjs";
 
 const RANGES = [0.75, 1.5, 3, 6, 12, 24];
 const RING_STEP = { 0.75: 0.25, 1.5: 0.25, 3: 0.5, 6: 1, 12: 2, 24: 4 };
@@ -38,26 +40,25 @@ const FLOE_FREQ = FORM_CODE_OF.map(c => {
 });
 
 const COL = {
-  bg: "#02060f",
-  ppiBg: [3, 10, 24],
-  ring: "rgba(90, 190, 170, 0.55)",
-  ringText: "rgba(140, 220, 200, 0.9)",
-  scale: "rgba(110, 200, 180, 0.8)",
-  text: "#9fe3cf",
-  textDim: "#5f9f90",
+  bg: "#050b09",
+  ring: "rgba(140, 185, 165, 0.38)",
+  ringText: "#a9c9ba",
+  scale: "#7f9e90",
+  text: "#dff0e6",
+  textDim: "#7f9e90",
   warn: "#ffb020",
   alarm: "#ff4040",
   heading: "rgba(230, 245, 240, 0.85)",
-  coast: "rgba(255, 70, 200, 0.85)",
-  route: "rgba(90, 200, 255, 0.6)",
-  arpa: "#7dffd2",
+  coast: "rgba(214, 238, 226, 0.8)",
+  route: "#ff5cab",
+  arpa: "#7ff0c4",
   own: "#e8fff8"
 };
 
-// Echo palette: deep navy -> amber -> yellow -> pale yellow (classic modern radar video).
+// Echo palette: near-black green -> amber -> yellow -> pale yellow (classic modern radar video).
 function buildPalette() {
   const stops = [
-    [0.0, [3, 10, 24]], [0.06, [10, 22, 40]], [0.22, [96, 46, 4]], [0.45, [205, 112, 0]],
+    [0.0, [6, 14, 11]], [0.06, [18, 28, 20]], [0.22, [96, 46, 4]], [0.45, [205, 112, 0]],
     [0.72, [255, 192, 24]], [1.0, [255, 246, 190]]
   ];
   const pal = new Uint32Array(256);
@@ -87,7 +88,7 @@ const wrap360 = a => ((a % 360) + 360) % 360;
 const fmt = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : "—");
 const pad3 = v => (Number.isFinite(v) ? String(Math.round(wrap360(v)) % 360).padStart(3, "0") : "———");
 
-export function createRadarView(canvas, { world, ice, chart } = {}) {
+export function createRadarView(canvas, { world, ice } = {}) {
   if (!canvas) throw new TypeError("createRadarView: canvas required");
   const ctx = canvas.getContext("2d");
   const off = document.createElement("canvas");
@@ -110,23 +111,8 @@ export function createRadarView(canvas, { world, ice, chart } = {}) {
   const rNm = new Float32Array(NR), rM = new Float32Array(NR);
   const pfIce = new Float32Array(NR), pfLand = new Float32Array(NR), clutA = new Float32Array(NR), snowA = new Float32Array(NR);
 
-  // ENC coastline overlay: land/sea cell edges (world nm), computed once.
-  const coast = buildCoast(world);
-
-  function buildCoast(w) {
-    if (!w) return new Float32Array(0);
-    const segs = [];
-    const { nx, ny, cell, land } = w;
-    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
-      if (!land[iy * nx + ix]) continue;
-      const x0 = ix * cell, y0 = iy * cell, x1 = x0 + cell, y1 = y0 + cell;
-      if (ix > 0 && !land[iy * nx + ix - 1]) segs.push(x0, y0, x0, y1);
-      if (ix < nx - 1 && !land[iy * nx + ix + 1]) segs.push(x1, y0, x1, y1);
-      if (iy > 0 && !land[(iy - 1) * nx + ix]) segs.push(x0, y0, x1, y0);
-      if (iy < ny - 1 && !land[(iy + 1) * nx + ix]) segs.push(x0, y1, x1, y1);
-    }
-    return Float32Array.from(segs);
-  }
+  // ENC coastline overlay: the same smoothed coast as the chart (world nm).
+  const coast = Float32Array.from(coastline(world).flat());
 
   // ---------------------------------------------------------------------------------------------------------
   // Geometry
@@ -373,7 +359,7 @@ export function createRadarView(canvas, { world, ice, chart } = {}) {
   }
 
   function font(px, weight = "") {
-    return `${weight} ${Math.round(px * dpr)}px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace`.trim();
+    return `${weight} ${Math.round(px * dpr)}px B612, "Segoe UI", system-ui, sans-serif`.trim();
   }
 
   function drawRings(rot) {
@@ -459,11 +445,11 @@ export function createRadarView(canvas, { world, ice, chart } = {}) {
     }
     ctx.stroke();
     // Active route (ECDIS overlay).
-    const path = state.activePath ?? [];
+    const here = pointAlong(state.activePath, state.pathAlong);
+    const path = state.arrived ? [] : [here, ...state.activePath.slice(here.seg + 1)];
     if (path.length > 1) {
       ctx.strokeStyle = COL.route;
-      ctx.setLineDash([6 * dpr, 5 * dpr]);
-      ctx.lineWidth = 1 * dpr;
+      ctx.lineWidth = 1.5 * dpr;
       ctx.beginPath();
       path.forEach((p, j) => { const s = toScreen(state, p.x, p.y, rot); if (j) ctx.lineTo(s.x, s.y); else ctx.moveTo(s.x, s.y); });
       ctx.stroke();
@@ -579,7 +565,7 @@ export function createRadarView(canvas, { world, ice, chart } = {}) {
     const bw = wmax + pad * 2, bh = lh * lines.length + pad * 2 - (lh - fs * dpr);
     const x = corner.includes("r") ? W - bw - 4 * dpr : 4 * dpr;
     const y = corner.includes("b") ? H - bh - 4 * dpr : 4 * dpr;
-    ctx.fillStyle = "rgba(2, 8, 18, 0.72)";
+    ctx.fillStyle = "rgba(5, 11, 9, 0.78)";
     ctx.fillRect(x, y, bw, bh);
     ctx.textBaseline = "top"; ctx.textAlign = "left";
     lines.forEach((l, j) => { ctx.fillStyle = l.color ?? COL.text; ctx.fillText(l.text, x + pad, y + pad + j * lh); });
@@ -591,7 +577,6 @@ export function createRadarView(canvas, { world, ice, chart } = {}) {
     const sp = state.ship ?? {};
     const small = Math.min(W, H) / dpr < 420;
     const hs = state.heading ?? {};
-    const src = hs.selected === "gnss" ? "GNSS CMP" : "GYRO";
     const loss = r.lossDb?.[band] ?? 0;
     const heaterFail = r.heaterOk === false;
     const icingColor = heaterFail ? COL.alarm : loss > 3 ? COL.warn : COL.textDim;
@@ -608,44 +593,41 @@ export function createRadarView(canvas, { world, ice, chart } = {}) {
     if (small) {
       // Compact: two short lines per corner so the PPI stays visible on a phone.
       textBox([
-        { text: `${band}${bandMode === "auto" ? "-AUTO" : ""} ${rangeNm}NM/${RING_STEP[rangeNm]}` },
-        { text: `${orientation === "north" ? "N-UP" : "H-UP"} ICE ${iceMode ? "ON" : "OFF"}`, color: iceMode ? COL.text : COL.textDim }
+        { text: `${band}-band ${rangeNm} nm` },
+        { text: `${orientation === "north" ? "North" : "Head"} up${iceMode ? ", ice" : ""}`, color: iceMode ? COL.text : COL.textDim }
       ], "tl");
       textBox([
-        { text: `HDG ${pad3(indicatedHeading(state))} ${hs.selected === "gnss" ? "GNSS" : "GYRO"}` },
-        { text: `SOG ${fmt(sp.sog)} ${pad3(state.t > 0 ? sp.cog : sp.hdg)}°` }
+        { text: `Hdg ${pad3(indicatedHeading(state))}°` },
+        { text: `${fmt(sp.sog)} kn` }
       ], "tr");
-      const bl = [{ text: `GRWLR ${fmt(r.growlerAssuredNm, 2)}nm`, color: growColor }];
-      if (heaterFail || loss > 0.5) bl.unshift({ text: `ICING ${fmt(loss)}dB${heaterFail ? " HTR FAIL" : ""}`, color: icingColor });
-      else bl.unshift({ text: `CLUT ${fmt(r.bands?.[band]?.seaClutterNm, 2)}nm` });
+      const bl = [{ text: `Growler ${fmt(r.growlerAssuredNm, 2)} nm`, color: growColor }];
+      if (heaterFail || loss > 0.5) bl.unshift({ text: `Icing ${fmt(loss)} dB`, color: icingColor });
+      else bl.unshift({ text: `Clutter ${fmt(r.bands?.[band]?.seaClutterNm, 1)} nm` });
       textBox(bl, "bl");
-      const br = [{ text: `ARPA ${dang.length}` }];
-      if (worst) br.push({ text: `${worst.t.id} ${fmt(worst.t.cpaNm, 2)}/${fmt(worst.t.tcpaMin, 0)}m`, color: worstColor });
+      const br = [{ text: `${dang.length} tracked` }];
+      if (worst) br.push({ text: `${worst.t.id} ${fmt(worst.t.cpaNm, 2)} nm, ${fmt(worst.t.tcpaMin, 0)} min`, color: worstColor });
       textBox(br, "br");
       return;
     }
-    const bandLabel = band === "X" ? "X-BAND 9.4 GHz" : "S-BAND 3.0 GHz";
     textBox([
-      { text: `${bandLabel}${bandMode === "auto" ? " AUTO" : ""}` },
-      { text: `RNG ${rangeNm} NM  RINGS ${RING_STEP[rangeNm]}` },
-      { text: `${orientation === "north" ? "NORTH UP" : "HEAD UP"}  TM` },
-      { text: `ICE MODE ${iceMode ? "ON (SCAN AVG)" : "OFF"}`, color: iceMode ? COL.text : COL.textDim }
+      { text: `${band}-band, ${band === "X" ? "9.4" : "3.0"} GHz${bandMode === "auto" ? " (auto)" : ""}` },
+      { text: `Range ${rangeNm} nm, rings ${RING_STEP[rangeNm]}` },
+      { text: `${orientation === "north" ? "North" : "Head"} up, true motion` },
+      { text: `Ice mode ${iceMode ? "on" : "off"}`, color: iceMode ? COL.text : COL.textDim }
     ], "tl");
     textBox([
-      { text: `HDG ${pad3(indicatedHeading(state))}° ${src}` },
-      { text: `SOG ${fmt(sp.sog)} kn COG ${pad3(state.t > 0 ? sp.cog : sp.hdg)}°` },
-      { text: `GAIN ${Math.round(gain * 100)} SEA ${Math.round(sea * 100)} RAIN ${Math.round(rain * 100)}`, color: COL.textDim },
-      { text: state.clock ? `${state.clock} UTC` : "", color: COL.textDim }
+      { text: `Heading ${pad3(indicatedHeading(state))}° ${hs.selected === "gnss" ? "GNSS compass" : "gyro"}` },
+      { text: `Made good ${pad3(state.t > 0 ? sp.cog : sp.hdg)}°, ${fmt(sp.sog)} kn` }
     ], "tr");
     textBox([
-      { text: heaterFail ? `ANT ICING ${fmt(loss)} dB HEATER FAIL (PC 9.3.2.1.3)` : `ANT HEATER OK  ${fmt(loss)} dB`, color: icingColor },
-      { text: `SEA CLUTTER ${fmt(r.bands?.[band]?.seaClutterNm, 2)} nm` },
-      { text: `GROWLER ASSURED ${fmt(r.growlerAssuredNm, 2)} nm`, color: growColor }
+      { text: heaterFail ? `Antenna icing ${fmt(loss)} dB, heater failed` : `Antenna icing ${fmt(loss)} dB`, color: icingColor },
+      { text: `Sea clutter to ${fmt(r.bands?.[band]?.seaClutterNm, 2)} nm` },
+      { text: `Growler certain within ${fmt(r.growlerAssuredNm, 2)} nm`, color: growColor }
     ], "bl");
-    const br = [{ text: `ARPA ${dang.length} TRK` }];
+    const br = [{ text: `${dang.length} tracked` }];
     if (worst) {
-      br.push({ text: `${worst.t.id} CPA ${fmt(worst.t.cpaNm, 2)} TCPA ${fmt(worst.t.tcpaMin, 1)}m`, color: worstColor });
-      if (worst.danger) br.push({ text: `STAND-OFF ${fmt(worst.so, 2)} nm`, color: COL.alarm });
+      br.push({ text: `${worst.t.id} passes at ${fmt(worst.t.cpaNm, 2)} nm in ${fmt(worst.t.tcpaMin, 0)} min`, color: worstColor });
+      if (worst.danger) br.push({ text: `Inside its ${fmt(worst.so, 2)} nm stand-off`, color: COL.alarm });
     }
     textBox(br, "br");
   }

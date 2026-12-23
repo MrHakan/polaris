@@ -1,4 +1,4 @@
-// view3d.mjs — 3D view of the POLARIS polar navigation simulator. Hand-written WebGL1, no library.
+// scene3d.mjs — the 3D view. Hand-written WebGL 1, no library.
 //
 //   const v = createView3D(canvas, { world, ice, chart });
 //   v.render(state);  v.resize();  v.setCamera("chase" | "bridge" | "orbit" | "top");  v.dispose();
@@ -15,490 +15,29 @@
 // geometry with freeboard and submerged sides, and rubble ridges as 3D piles; the plane discards those floes.
 // All of this is read-only on world / ice / state.
 
-import { ICE_TYPES, NT, TYPE_INDEX, FORM_CODES, FORM_FLOE_M } from "./tables.mjs";
-import { fbm, hash2 } from "./world.mjs";
+import { ICE_TYPES, NT, TYPE_INDEX, FORM_CODES, FORM_FLOE_M } from "../../../sim/tables.mjs";
+import { fbm, hash2 } from "../../../sim/world.mjs";
+import { buildBerg, buildRidge } from "./glacial.mjs";
+import { IDENT, lookAt, MeshBuilder, perspective, rotY } from "./mesh.mjs";
+import { gapOf, hash22, JIT, presentProb, unwarp } from "./noise.mjs";
+import {
+  FLAT_FS, FLAT_VS, ICE_FS, ICE_VS, LIT_FS, LIT_VS, MIN_CPU_FLOE, NEAR_PER_S, SHADOW_FS, SHADOW_VS, SKY_FS, SKY_VS, SNOW_FS, SNOW_VS,
+  TRACK_N, WATER_FS, WATER_VS
+} from "./shaders.mjs";
+import { buildCargoShip, buildIcebreaker } from "./ships.mjs";
+import { sunDirection } from "./sun.mjs";
 
 const NM = 1852;
 const DEG = Math.PI / 180;
-const JIT = 0.8;                 // Voronoi site jitter (fraction of a lattice cell)
 const RIDGE_S = 220;             // ridge lattice (m, material space)
-const NEAR_R = 1500;             // CPU floes inside this radius (m) …
-const NEAR_PER_S = 25;           // … and inside 25 floe spacings
-const MIN_CPU_FLOE = 20;         // smaller floes stay procedural
+const NEAR_R = 1500;             // CPU floes inside this radius (m)
 const RIDGE_R = 2600;            // CPU ridges inside this radius (m)
 const REBUILD_M = 0.25 * NM;     // rebuild near geometry after this much ship motion
-const TRACK_N = 24;
 const FLOE_OF_IDX = FORM_CODES.map(f => {
   const v = FORM_FLOE_M[f.code];
   return v && v > 0 ? v : 40;    // fast ice ("8"), icebergs ("9"), unknown: 40 m texture scale
 });
 
-// ---------------------------------------------------------------------------------------------------------
-// Float32-exact hash shared by JS (geometry) and GLSL (procedural ice) so both see the same floes.
-// ---------------------------------------------------------------------------------------------------------
-const f32 = Math.fround;
-const fr = x => f32(x - Math.floor(x));
-const mod4096 = x => f32(((x % 4096) + 4096) % 4096);
-const K1 = f32(0.1031), K2 = f32(0.1030), K3 = f32(0.0973), K33 = f32(33.33);
-function hash22(px, py) {
-  px = mod4096(px); py = mod4096(py);
-  let a = fr(f32(px * K1)), b = fr(f32(py * K2)), c = fr(f32(px * K3));
-  const d = f32(f32(f32(a * f32(b + K33)) + f32(b * f32(c + K33))) + f32(c * f32(a + K33)));
-  a = f32(a + d); b = f32(b + d); c = f32(c + d);
-  return [fr(f32(f32(a + b) * c)), fr(f32(f32(a + c) * b))];
-}
-const presentProb = cov => Math.min(1, Math.max(0, cov * 1.1 + (cov > 0.93 ? 0.2 : 0)));
-const gapOf = (s, cov, pres) => s * (0.012 + 0.16 * (1 - cov)) * (pres > 0.5 ? 0.4 : 1);
-function vnoiseJS(px, py) {
-  const ix = Math.floor(px), iy = Math.floor(py);
-  let fx = px - ix, fy = py - iy;
-  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
-  const a = hash22(ix, iy)[0], b = hash22(ix + 1, iy)[0], c = hash22(ix, iy + 1)[0], d = hash22(ix + 1, iy + 1)[0];
-  const ab = a + (b - a) * fx, cd = c + (d - c) * fx;
-  return ab + (cd - ab) * fy;
-}
-function warpOf(mx, my, s) {
-  const qx = mx / (0.8 * s), qy = my / (0.8 * s);
-  return [
-    s * 0.2 * (vnoiseJS(qx, qy) - 0.5 + 0.3 * (vnoiseJS(qx * 2.3 + 17, qy * 2.3 + 17) - 0.5)),
-    s * 0.2 * (vnoiseJS(qx + 41, qy + 41) - 0.5 + 0.3 * (vnoiseJS(qx * 2.3 + 59, qy * 2.3 + 59) - 0.5))
-  ];
-}
-/** Inverse of w = m + warp(m): material point whose warped position is (wx, wy). */
-function unwarp(wx, wy, s) {
-  let mx = wx, my = wy;
-  for (let k = 0; k < 4; k++) { const w = warpOf(mx, my, s); mx = wx - w[0]; my = wy - w[1]; }
-  return [mx, my];
-}
-
-const GLSL_HASH = `
-vec2 hash22(vec2 p) {
-  p = mod(p, 4096.0);
-  vec3 p3 = fract(vec3(p.x * 0.1031, p.y * 0.1030, p.x * 0.0973));
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract(vec2((p3.x + p3.y) * p3.z, (p3.x + p3.z) * p3.y));
-}
-float presentProb(float cov) { return clamp(cov * 1.1 + (cov > 0.93 ? 0.2 : 0.0), 0.0, 1.0); }
-float gapOf(float s, float cov, float pres) { return s * (0.012 + 0.16 * (1.0 - cov)) * (pres > 0.5 ? 0.4 : 1.0); }
-float vnoise(vec2 p) {
-  vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-  float a = hash22(i).x, b = hash22(i + vec2(1.0, 0.0)).x, c = hash22(i + vec2(0.0, 1.0)).x, d = hash22(i + vec2(1.0, 1.0)).x;
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-// Floe-edge warp (irregular floe outlines), in units of the floe spacing s.
-vec2 warpOf(vec2 m, float s) {
-  vec2 q = m / (0.8 * s);
-  return s * vec2(vnoise(q) - 0.5 + 0.3 * (vnoise(q * 2.3 + 17.0) - 0.5), vnoise(q + 41.0) - 0.5 + 0.3 * (vnoise(q * 2.3 + 59.0) - 0.5)) * 0.2;
-}
-// Hummocks / rubble patches on a floe top: brightness term, density ~ ridged fraction.
-float hummock(vec2 m, float rough) {
-  float h = vnoise(m / 7.0) * 0.65 + vnoise(m / 2.1) * 0.35;
-  return smoothstep(1.0 - rough * 0.9, 1.05 - rough * 0.9, h);
-}
-`;
-
-// ---------------------------------------------------------------------------------------------------------
-// Small matrix helpers (column-major Float32Array)
-// ---------------------------------------------------------------------------------------------------------
-function perspective(fovy, aspect, near, far) {
-  const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
-  return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
-}
-function lookAt(e, t, u) {
-  let zx = e[0] - t[0], zy = e[1] - t[1], zz = e[2] - t[2];
-  let l = Math.hypot(zx, zy, zz) || 1; zx /= l; zy /= l; zz /= l;
-  let xx = u[1] * zz - u[2] * zy, xy = u[2] * zx - u[0] * zz, xz = u[0] * zy - u[1] * zx;
-  l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
-  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
-  return new Float32Array([xx, yx, zx, 0, xy, yy, zy, 0, xz, yz, zz, 0,
-    -(xx * e[0] + xy * e[1] + xz * e[2]), -(yx * e[0] + yy * e[1] + yz * e[2]), -(zx * e[0] + zy * e[1] + zz * e[2]), 1]);
-}
-function rotY(a) {
-  const c = Math.cos(a), s = Math.sin(a);
-  return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]);
-}
-const IDENT = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-
-// ---------------------------------------------------------------------------------------------------------
-// Mesh builder: positions / normals / colours (+ optional site), auto-split into ≤ 65000-vertex chunks.
-// ---------------------------------------------------------------------------------------------------------
-class MeshBuilder {
-  constructor() { this.chunks = []; this.newChunk(); }
-  newChunk() {
-    this.c = { p: [], n: [], col: [], s: [], idx: [], nv: 0 };
-    this.chunks.push(this.c);
-  }
-  ensure(k) { if (this.c.nv + k > 65000) this.newChunk(); }
-  v(x, y, z, nx, ny, nz, r, g, b, a = 1, sx = 0, sz = 0) {
-    const c = this.c;
-    c.p.push(x, y, z); c.n.push(nx, ny, nz);
-    const q = v => Math.max(0, Math.min(255, Math.round(v * 255)));
-    c.col.push(q(r), q(g), q(b), q(a));
-    c.s.push(sx, sz);
-    return c.nv++;
-  }
-  tri(a, b, c) { this.c.idx.push(a, b, c); }
-  quad(a, b, c, d) { this.c.idx.push(a, b, c, a, c, d); }
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Shaders
-// ---------------------------------------------------------------------------------------------------------
-const PREC = `#ifdef GL_FRAGMENT_PRECISION_HIGH
-precision highp float;
-#else
-precision mediump float;
-#endif
-`;
-
-const LIT_VS = `
-attribute vec3 aPos; attribute vec3 aNor; attribute vec4 aCol; attribute vec2 aMat;
-uniform mat4 uProj, uView, uModel; uniform vec3 uOffset;
-varying vec3 vNor; varying vec4 vCol; varying vec3 vRel; varying vec2 vMat;
-void main() {
-  vMat = aMat;
-  vec4 w = uModel * vec4(aPos, 1.0);
-  w.xyz += uOffset;
-  vRel = w.xyz;
-  vNor = (uModel * vec4(aNor, 0.0)).xyz;
-  vCol = aCol;
-  gl_Position = uProj * uView * vec4(w.xyz, 1.0);
-}`;
-
-const LIT_FS = PREC + `
-varying vec3 vNor; varying vec4 vCol; varying vec3 vRel; varying vec2 vMat;
-uniform vec3 uSunDir, uSunCol, uAmb, uFogCol, uCamRel, uWaterDeep, uOrigin; uniform float uFogK, uFogS, uPixAng;
-uniform vec2 uTrack[${TRACK_N}]; uniform float uTrackN, uChanW, uChannel;
-${GLSL_HASH}
-float chanDist(vec2 q) {
-  float d = 1e9;
-  for (int i = 0; i < ${TRACK_N - 1}; i++) {
-    if (float(i) >= uTrackN - 1.0) break;
-    vec2 a = uTrack[i], b = uTrack[i + 1], ab = b - a;
-    float t = clamp(dot(q - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
-    d = min(d, length(q - a - ab * t));
-  }
-  return d;
-}
-void main() {
-  // Ice broken by the own ship: the channel cuts through near-field floes and ridges.
-  if (uChannel > 0.5 && vRel.y > -0.5 && chanDist(vRel.xz) < uChanW) discard;
-  vec3 n = normalize(vNor);
-  vec3 base = vCol.rgb;
-  if (vCol.a < 0.75 && n.y > 0.7) {                     // snow-covered floe top (material coordinates)
-    vec2 sc = vRel.xz + uOrigin.xz;
-    vec2 m = vec2(sc.x, -sc.y) + vMat;
-    vec3 V = vRel - uCamRel; float dist = length(V);
-    float fp = dist * uPixAng / max(0.08, abs(V.y) / dist);
-    float fine = 1.0 - smoothstep(0.6, 2.5, fp);
-    float sn = vnoise(m / 9.0) * 0.6 + mix(0.5, vnoise(m / 2.3), fine) * 0.4;
-    base *= 0.95 + 0.07 * sn;
-    float hk = hummock(m, vCol.a / 0.7);
-    base = mix(base, base * vec3(0.88, 0.91, 0.95), hk * 0.4 * (1.0 - smoothstep(1.0, 6.0, fp)));
-  }
-  float diff = max(dot(n, uSunDir), 0.0);
-  float hemi = 0.78 + 0.22 * n.y;
-  vec3 col = base * (uAmb * hemi + uSunCol * diff);
-  if (vRel.y < 0.0) {                                   // submerged: blue-green, fading with depth
-    float d = clamp(-vRel.y / 38.0, 0.0, 1.0);
-    col = mix(col * vec3(0.45, 0.82, 0.86), uWaterDeep, 0.25 + 0.75 * d);
-  }
-  float f = exp(-uFogK * uFogS * length(vRel - uCamRel));
-  gl_FragColor = vec4(mix(uFogCol, col, f), 1.0);
-}`;
-
-const FLAT_VS = `
-attribute vec3 aPos; attribute vec4 aCol;
-uniform mat4 uProj, uView; uniform vec3 uOffset;
-varying vec4 vCol; varying vec3 vRel;
-void main() { vRel = aPos + uOffset; vCol = aCol; gl_Position = uProj * uView * vec4(vRel, 1.0); }`;
-const FLAT_FS = PREC + `
-varying vec4 vCol; varying vec3 vRel;
-uniform vec3 uFogCol, uCamRel; uniform float uFogK, uFogS;
-void main() {
-  float f = exp(-uFogK * uFogS * length(vRel - uCamRel));
-  gl_FragColor = vec4(mix(uFogCol, vCol.rgb, f), vCol.a * f);
-}`;
-
-const SKY_VS = `
-attribute vec2 aPos; attribute vec3 aRay;
-varying vec3 vRay;
-void main() { vRay = aRay; gl_Position = vec4(aPos, 0.9999, 1.0); }`;
-const SKY_FS = PREC + `
-varying vec3 vRay;
-uniform vec3 uSunDir, uZenith, uHorizon, uFogCol, uSunCol; uniform float uFoggy;
-void main() {
-  vec3 r = normalize(vRay);
-  float e = r.y;
-  vec3 col = mix(uHorizon, uZenith, pow(clamp(e, 0.0, 1.0), 0.55));
-  col = mix(col, uHorizon * 0.92, smoothstep(0.0, -0.08, e));
-  float sd = max(dot(r, uSunDir), 0.0);
-  col += uSunCol * (pow(sd, 900.0) * 6.0 + pow(sd, 40.0) * 0.25 + pow(sd, 6.0) * 0.08) * (1.0 - uFoggy * 0.85);
-  col = mix(col, uFogCol, uFoggy * (0.55 + 0.45 * (1.0 - clamp(e * 3.0, 0.0, 1.0))));
-  gl_FragColor = vec4(col, 1.0);
-}`;
-
-const WATER_VS = `
-attribute vec2 aPos;
-uniform mat4 uProj, uView; uniform vec3 uOrigin; uniform float uTime, uAmp; uniform vec2 uWind;
-#ifdef USE_VTF
-uniform sampler2D uTexA; uniform vec2 uSize;
-#endif
-varying vec3 vRel; varying vec3 vNor; varying vec2 vAbs;
-void main() {
-  vec2 xz = aPos;
-  vec2 abs2 = xz + uOrigin.xz;
-  float fade = 1.0 - smoothstep(900.0, 3500.0, length(xz));
-#ifdef USE_VTF
-  // Ice damps waves: none above ~3/10 local concentration, so wave crests never rise through floes.
-  vec4 A = texture2DLod(uTexA, vec2(abs2.x, -abs2.y) / uSize, 0.0);
-  float c = clamp((A.r + A.b) * 3.0, 0.0, 1.0);
-  fade *= (1.0 - c) * (1.0 - c) * (1.0 - smoothstep(0.45, 0.55, A.a));
-#endif
-  float h = 0.0; vec2 g = vec2(0.0);
-  vec2 d0 = uWind, d1 = vec2(-uWind.y, uWind.x);
-  vec2 dirs[4];
-  dirs[0] = d0; dirs[1] = normalize(d0 + 0.6 * d1); dirs[2] = normalize(d0 - 0.5 * d1); dirs[3] = normalize(d0 + 1.4 * d1);
-  float lens[4]; lens[0] = 78.0; lens[1] = 47.0; lens[2] = 29.0; lens[3] = 17.0;
-  float amps[4]; amps[0] = 1.0; amps[1] = 0.55; amps[2] = 0.32; amps[3] = 0.18;
-  for (int i = 0; i < 4; i++) {
-    float k = 6.2831853 / lens[i];
-    float w = sqrt(9.81 * k);
-    float ph = k * dot(dirs[i], abs2) - w * uTime + float(i) * 1.7;
-    float a = uAmp * amps[i] * fade * (1.0 - smoothstep(lens[i] * 5.0, lens[i] * 14.0, length(xz)));
-    h += a * sin(ph);
-    g += a * k * cos(ph) * dirs[i];
-  }
-  vNor = normalize(vec3(-g.x, 1.0, -g.y));
-  vRel = vec3(xz.x, h, xz.y);
-  vAbs = abs2;
-  gl_Position = uProj * uView * vec4(vRel, 1.0);
-}`;
-const WATER_FS = PREC + `
-varying vec3 vRel; varying vec3 vNor; varying vec2 vAbs;
-uniform vec3 uCamRel, uSunDir, uSunCol, uFogCol, uZenith, uHorizon, uWaterDeep; uniform float uFogK, uFogS, uTime, uRipple;
-void main() {
-  vec3 n = vNor;
-  // small ripples for glitter
-  float r1 = sin(dot(vAbs, vec2(0.71, 0.70)) * 0.9 + uTime * 2.1) + sin(dot(vAbs, vec2(-0.45, 0.89)) * 1.3 - uTime * 2.7);
-  float r2 = cos(dot(vAbs, vec2(0.93, -0.36)) * 1.1 + uTime * 1.9) + cos(dot(vAbs, vec2(0.2, 0.98)) * 0.7 - uTime * 1.4);
-  n = normalize(n + vec3(r1, 0.0, r2) * 0.035 * uRipple * (1.0 - smoothstep(60.0, 300.0, length(vRel - uCamRel))));
-  vec3 V = vRel - uCamRel; float dist = length(V); vec3 v = V / dist;
-  vec3 R = reflect(v, n);
-  float cosT = max(dot(-v, n), 0.0);
-  float F = 0.02 + 0.98 * pow(1.0 - cosT, 5.0);
-  vec3 sky = mix(uHorizon, uZenith, pow(clamp(R.y, 0.0, 1.0), 0.6));
-  vec3 col = mix(uWaterDeep, sky, F);
-  col += uSunCol * pow(max(dot(R, uSunDir), 0.0), 220.0) * 2.5;
-  float a = mix(0.70, 0.97, F);
-  float f = exp(-uFogK * uFogS * dist);
-  gl_FragColor = vec4(mix(uFogCol, col, f), mix(1.0, a, f));
-}`;
-
-const SNOW_VS = `
-attribute vec3 aSeed;
-uniform mat4 uProj, uView; uniform vec3 uCamRel, uCamAbs, uDrift; uniform float uTime, uBox, uSize;
-varying float vA;
-void main() {
-  vec3 p = aSeed * uBox + uDrift * uTime - uCamAbs;
-  p = mod(p, uBox) - 0.5 * uBox;
-  p.x += sin(uTime * 1.3 + aSeed.y * 40.0) * 0.6;
-  vec4 v = uView * vec4(uCamRel + p, 1.0);
-  gl_Position = uProj * v;
-  float z = max(-v.z, 0.5);
-  gl_PointSize = clamp(uSize / z, 1.0, 7.0);
-  vA = clamp(1.0 - length(p) / (0.55 * uBox), 0.0, 1.0);
-}`;
-const SNOW_FS = PREC + `
-varying float vA;
-void main() {
-  vec2 c = gl_PointCoord - 0.5;
-  float a = smoothstep(0.5, 0.15, length(c)) * vA * 0.9;
-  if (a < 0.02) discard;
-  gl_FragColor = vec4(0.97, 0.98, 1.0, a);
-}`;
-
-const ICE_VS = `
-attribute vec3 aPos;
-uniform mat4 uProj, uView; uniform vec3 uOffset;
-varying vec3 vAbs; varying vec3 vRel;
-void main() { vAbs = aPos; vRel = aPos + uOffset; gl_Position = uProj * uView * vec4(vRel, 1.0); }`;
-
-const ICE_FS = PREC + `
-varying vec3 vAbs; varying vec3 vRel;
-uniform sampler2D uTexA, uTexB, uTexC;
-uniform vec2 uN, uSize;
-uniform float uFloe[11];
-uniform vec2 uNearC; uniform float uNearR, uRidgeR, uRidgeS;
-uniform vec2 uTrack[${TRACK_N}]; uniform float uTrackN, uChanW;
-uniform vec3 uCamRel, uSunDir, uSunCol, uAmb, uFogCol; uniform float uFogK, uFogS, uPixAng;
-${GLSL_HASH}
-vec2 uvOf(vec2 pm) { return pm / uSize; }
-vec4 tA(vec2 pm) { return texture2D(uTexA, uvOf(pm)); }
-vec4 tC(vec2 pm) { return texture2D(uTexC, uvOf(pm)); }
-float b255(float v) { return floor(v * 255.0 + 0.5); }
-vec2 dec(vec4 t) { return vec2((b255(t.r) * 256.0 + b255(t.g)) * 0.5 - 16384.0, (b255(t.b) * 256.0 + b255(t.a)) * 0.5 - 16384.0); }
-vec2 dispAt(vec2 pm) {
-  vec2 tc = pm / uSize * uN - 0.5;
-  vec2 i0 = floor(tc), f = tc - i0;
-  vec2 lo = 0.5 / uN, hi = 1.0 - 0.5 / uN;
-  vec2 u00 = clamp((i0 + 0.5) / uN, lo, hi), u11 = clamp((i0 + 1.5) / uN, lo, hi);
-  vec2 a = dec(texture2D(uTexB, u00)), b = dec(texture2D(uTexB, vec2(u11.x, u00.y)));
-  vec2 c = dec(texture2D(uTexB, vec2(u00.x, u11.y))), d = dec(texture2D(uTexB, u11));
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-float chanDist(vec2 q) {          // q: map metres (east, north)
-  float d = 1e9;
-  for (int i = 0; i < ${TRACK_N - 1}; i++) {
-    if (float(i) >= uTrackN - 1.0) break;
-    vec2 a = uTrack[i], b = uTrack[i + 1], ab = b - a;
-    float t = clamp(dot(q - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
-    d = min(d, length(q - a - ab * t));
-  }
-  return d;
-}
-float floeSize(float idx) {
-  float s = 40.0;
-  for (int k = 0; k < 11; k++) if (abs(float(k) - idx) < 0.5) s = uFloe[k];
-  return s;
-}
-vec3 iceTop(float h) {
-  vec3 c = mix(vec3(0.50, 0.56, 0.60), vec3(0.70, 0.75, 0.79), smoothstep(0.08, 0.14, h));
-  c = mix(c, vec3(0.84, 0.88, 0.91), smoothstep(0.15, 0.26, h));
-  return mix(c, vec3(0.95, 0.97, 0.99), smoothstep(0.28, 0.45, h));
-}
-void main() {
-  vec2 p = vec2(vAbs.x, -vAbs.z);
-  if (p.x < 0.0 || p.y < 0.0 || p.x > uSize.x || p.y > uSize.y) discard;
-  vec4 A = tA(p);
-  if (A.a > 0.55) discard;                                  // fast ice: separate mesh
-  float ctOld = A.r, hOld = A.g * 4.0, newC = A.b;
-  if (ctOld < 0.004 && newC < 0.004) discard;
-  vec4 C = tC(p);
-  float idx = floor(C.r * 255.0 / 20.0 + 0.5);
-  float s = floeSize(idx);
-  vec3 V = vRel - uCamRel; float dist = length(V); vec3 vd = V / dist;
-  float fp = dist * uPixAng / max(0.08, abs(vd.y));
-  vec2 m = p + dispAt(p);
-  float chD = chanDist(p);
-  bool inChan = chD < uChanW;
-  float sc = inChan ? 3.5 : s;
-
-  // Voronoi in (warped) material space (iq's border distance)
-  vec2 mw = m + (inChan ? vec2(0.0) : warpOf(m, sc));
-  vec2 x = mw / sc, n = floor(x), fx = x - n;
-  vec2 mg = vec2(0.0), mr = vec2(0.0); float md = 8.0;
-  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
-    vec2 g = vec2(float(i), float(j));
-    vec2 o = 0.5 + (hash22(n + g) - 0.5) * ${JIT.toFixed(2)};
-    vec2 r = g + o - fx; float d = dot(r, r);
-    if (d < md) { md = d; mr = r; mg = g; }
-  }
-  float ed = 8.0;
-  for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
-    vec2 g = mg + vec2(float(i), float(j));
-    vec2 o = 0.5 + (hash22(n + g) - 0.5) * ${JIT.toFixed(2)};
-    vec2 r = g + o - fx;
-    if (dot(mr - r, mr - r) > 1e-5) ed = min(ed, dot(0.5 * (mr + r), normalize(r - mr)));
-  }
-  vec2 cellId = n + mg;
-  vec2 siteM = (cellId + 0.5 + (hash22(cellId) - 0.5) * ${JIT.toFixed(2)}) * sc;
-  vec2 siteCur = p + (siteM - mw);
-  vec4 As = tA(siteCur), Cs = tC(siteCur);
-  float chanCov = min(0.6, (ctOld + newC) * 0.9);         // broken ice in the ship's channel
-  float covS = inChan ? chanCov : As.r;
-  float presS = floor(Cs.g * 255.0 / 85.0 + 0.5);
-  vec2 hp = hash22(cellId + vec2(1291.0, 2741.0));
-  bool present = hp.x < (inChan ? chanCov : presentProb(covS));
-  float g = inChan ? sc * 0.16 : gapOf(sc, covS, presS);
-  float e = ed * sc - 0.5 * g;
-  if (idx < 0.5 && !inChan) e = 0.43 * sc - length(mr) * sc;   // pancake ice: round cakes
-  // CPU-built floe here? (same site test as the geometry builder)
-  if (!inChan && sc >= ${MIN_CPU_FLOE.toFixed(1)} && present && As.a < 0.45 &&
-      abs(floeSize(floor(Cs.r * 255.0 / 20.0 + 0.5)) - sc) < 0.5 &&
-      length(siteCur - uNearC) < min(uNearR, ${NEAR_PER_S.toFixed(1)} * sc) && chanDist(siteCur) >= uChanW && e > -fp) discard;
-
-  float t = smoothstep(0.12, 0.45, fp / sc);
-  float aD = present ? smoothstep(-fp, fp, e) : 0.0;
-  float avg = inChan ? chanCov * 0.9 : ctOld;
-  float iceA = mix(aD, avg, t);
-  float rimW = clamp(sc * 0.05, 0.25, 5.0);
-  float rim = present ? 1.0 - smoothstep(0.0, max(rimW, fp), e) : 0.0;
-  float hTop = inChan ? max(hOld, 0.3) : hOld;
-  vec3 top = iceTop(hTop) * (0.97 + 0.06 * hp.y);
-  float sn = vnoise(m / 9.0) * 0.6 + vnoise(m / 2.3) * 0.4;
-  top *= 0.96 + 0.06 * sn;
-  float rough = clamp(C.b * 1.8 + C.g * 0.8, 0.0, 1.0);
-  top = mix(top, top * vec3(0.88, 0.91, 0.95), hummock(m, rough) * 0.4 * (1.0 - smoothstep(1.0, 6.0, fp)));
-  vec3 iceCol = mix(top, vec3(0.42, 0.68, 0.74), rim * 0.6 * (1.0 - t));
-
-  // Rubble ridges (beyond the 3D ridge radius); same lattice and rule as the geometry builder.
-  if (C.b > 0.004 || C.g > 0.1) {
-    vec2 xr = m / uRidgeS, nr = floor(xr);
-    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
-      vec2 id = nr + vec2(float(i), float(j));
-      vec2 sM = (id + 0.5 + (hash22(id) - 0.5) * 0.8) * uRidgeS;
-      vec2 sC = p + (sM - m);
-      if (length(sC - uNearC) < uRidgeR) continue;
-      vec4 Ar = tA(sC), Cr = tC(sC);
-      if (Ar.r + Ar.b < 0.7) continue;
-      float sail = Cr.a * 4.0, pr = floor(Cr.g * 255.0 / 85.0 + 0.5);
-      vec2 h4 = hash22(id + vec2(37.0, 113.0));
-      if (h4.x >= Cr.b * 2.4 * (1.0 + 0.6 * pr) || sail < 0.3) continue;
-      float th = h4.y * 3.14159265;
-      vec2 dir = vec2(cos(th), sin(th));
-      float L = (0.55 + 0.4 * hash22(id + vec2(71.0, 19.0)).x) * uRidgeS;
-      vec2 q = m - sM; float tt = clamp(dot(q, dir), -0.5 * L, 0.5 * L);
-      vec2 perp = q - dir * tt; float dd = length(perp);
-      float w = 3.0 * sail + 2.0;
-      float ra = (1.0 - smoothstep(w - fp, w + fp, dd)) * min(1.0, w / max(fp, 0.001));
-      if (ra > 0.0) {
-        float side = sign(dir.x * q.y - dir.y * q.x);
-        vec2 n2 = normalize(vec2(-dir.y, dir.x)) * side;
-        float shade = 0.9 + 0.12 * dot(n2, normalize(vec2(uSunDir.x, -uSunDir.z))) * (1.0 - dd / w);
-        float speck = vnoise(m / 1.3);
-        vec3 rc = vec3(0.92, 0.95, 0.98) * shade * (0.86 + 0.2 * speck);
-        iceCol = mix(iceCol, rc, ra * 0.9);
-        iceA = max(iceA, ra);
-      }
-    }
-  }
-  // Nilas / new ice in the leads
-  float nil = clamp(newC / max(1.0 - ctOld, 0.05), 0.0, 1.0);
-  float pch = vnoise(m / 35.0) * 0.7 + vnoise(m / 9.0) * 0.3;
-  float nilD = smoothstep(pch - 0.08, pch + 0.08, nil);
-  float aN = mix(nilD, nil, smoothstep(5.0, 25.0, fp)) * 0.88;
-  vec3 nilCol = vec3(0.30, 0.37, 0.41) * (0.92 + 0.12 * vnoise(m / 4.0));
-  float alpha = iceA + (1.0 - iceA) * aN;
-  if (alpha < 0.01) discard;
-  vec3 col = (iceCol * iceA + nilCol * (1.0 - iceA) * aN) / alpha;
-  col *= uAmb + uSunCol * max(uSunDir.y, 0.0);
-  float f = exp(-uFogK * uFogS * dist);
-  gl_FragColor = vec4(mix(uFogCol, col, f), alpha);
-}`;
-
-// ---------------------------------------------------------------------------------------------------------
-// Sun position (UTC clock, chart date, lat/lon)
-// ---------------------------------------------------------------------------------------------------------
-function sunDirection(dateStr, clock, latDeg, lonDeg) {
-  const d = new Date(`${dateStr || "2026-05-24"}T00:00:00Z`);
-  const start = Date.UTC(d.getUTCFullYear(), 0, 0);
-  const N = Math.floor((d.getTime() - start) / 86400000);
-  const decl = 23.44 * Math.sin(2 * Math.PI * (284 + N) / 365) * DEG;
-  const [hh, mm, ss] = String(clock || "08:00:00").split(":").map(Number);
-  const utc = hh + mm / 60 + (ss || 0) / 3600;
-  const H = ((utc + lonDeg / 15) - 12) * 15 * DEG;
-  const phi = latDeg * DEG;
-  const sinE = Math.sin(phi) * Math.sin(decl) + Math.cos(phi) * Math.cos(decl) * Math.cos(H);
-  const elev = Math.asin(Math.max(-1, Math.min(1, sinE)));
-  const az = (Math.atan2(Math.sin(H), Math.cos(H) * Math.sin(phi) - Math.tan(decl) * Math.cos(phi)) / DEG + 180 + 360) % 360;
-  const e = Math.max(elev, 3 * DEG);
-  return [Math.sin(az * DEG) * Math.cos(e), Math.sin(e), -Math.cos(az * DEG) * Math.cos(e)];
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// View
-// ---------------------------------------------------------------------------------------------------------
 export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
   if (!canvas || !world || !ice) throw new TypeError("createView3D(canvas, {world, ice, chart}) required");
   const W = world.width * NM, H = world.height * NM;          // domain size (map metres)
@@ -510,14 +49,15 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
   const bergMeshes = new Map();
   let lastIceVersion = -1, texDirty = true;
   let wake = null, route = null, routeKey = "";
+  const casters = [];                                          // [meshes, offset, model] drawn this frame that throw a shadow
   const t0 = performance.now();
   let lastFrame = { origin: [0, 0, 0] };
 
   // ---------------- camera ----------------
   const camDefaults = {
-    chase: { yaw: 0, pitch: 14, dist: 420 },
+    chase: { yaw: 24, pitch: 13, dist: 300 },
     bridge: { yaw: 0, pitch: -3, fov: 60 },
-    orbit: { yaw: 210, pitch: 24, dist: 1100 },
+    orbit: { yaw: 210, pitch: 20, dist: 700 },
     top: { yaw: 0, pitch: 58, dist: 4200 }
   };
   const cam = { mode: "chase", s: JSON.parse(JSON.stringify(camDefaults)) };
@@ -662,8 +202,8 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
 
   const G_vtf = () => gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) > 0;
   function initGL() {
-    gl = canvas.getContext("webgl", { antialias: true, alpha: false, depth: true, premultipliedAlpha: false, powerPreference: "high-performance" })
-      || canvas.getContext("experimental-webgl", { antialias: true, alpha: false, depth: true });
+    gl = canvas.getContext("webgl", { antialias: true, alpha: false, depth: true, stencil: true, premultipliedAlpha: false, powerPreference: "high-performance" })
+      || canvas.getContext("experimental-webgl", { antialias: true, alpha: false, depth: true, stencil: true });
     if (!gl) throw new Error("WebGL is not available");
     P = {
       lit: compile(LIT_VS, LIT_FS, "lit"),
@@ -671,6 +211,7 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
       sky: compile(SKY_VS, SKY_FS, "sky"),
       water: compile((G_vtf() ? "#define USE_VTF\n" : "") + WATER_VS, WATER_FS, "water"),
       snow: compile(SNOW_VS, SNOW_FS, "snow"),
+      shadow: compile(SHADOW_VS, SHADOW_FS, "shadow"),
       ice: compile(ICE_VS, ICE_FS, "ice")
     };
     G = {};
@@ -685,8 +226,8 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     gl.bindBuffer(gl.ARRAY_BUFFER, G.sky.buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]), gl.STATIC_DRAW);
     G.snow = buildSnow();
-    G.ship = uploadBuilder(buildShip());
-    G.ib = uploadBuilder(buildShip([0.88, 0.36, 0.05]));     // icebreaker: orange hull
+    G.ship = uploadBuilder(buildCargoShip());
+    G.ib = uploadBuilder(buildIcebreaker());
     gl.disable(gl.CULL_FACE);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   }
@@ -930,184 +471,8 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     return { b, n };
   }
 
-  /** Own ship in local metres: bow towards −Z, y up, waterline y = 0. */
-  function buildShip(hull = [0.62, 0.08, 0.07]) {
-    const mb = new MeshBuilder();
-    const L = 150, B = 24, T = 8.5, D = 7.5;
-    const st = 28;
-    const halfB = z => {                              // z from −L/2 (bow) to +L/2 (stern)
-      const u = (z + L / 2) / L;                      // 0 bow .. 1 stern
-      if (u < 0.28) return B / 2 * Math.pow(Math.sin(u / 0.28 * Math.PI / 2), 0.75);
-      if (u > 0.9) return B / 2 * (1 - 0.25 * ((u - 0.9) / 0.1) ** 2);
-      return B / 2;
-    };
-    const keelY = z => { const u = (z + L / 2) / L; return u < 0.12 ? -T + (0.12 - u) / 0.12 * (T * 0.85) : -T; };
-    const red = hull, bottom = [0.33, 0.07, 0.06], black = [0.08, 0.08, 0.09];
-    const rows = [D, 1.2, 0.0, -0.6, null];          // deck edge, topside, waterline (boot top), bilge, keel
-    const ring = (z) => {
-      const hb = halfB(z), ky = keelY(z);
-      return [[hb, D], [hb, 1.2], [hb, 0], [hb * 0.98, -0.8], [hb * 0.92, (ky - 0.8) * 0.7], [hb * 0.55, ky], [0, ky]];
-    };
-    const colOf = y => y > 1.1 ? red : y > -0.9 ? black : bottom;
-    for (let s = 0; s < st; s++) {
-      const z0 = -L / 2 + L * s / st, z1 = -L / 2 + L * (s + 1) / st;
-      const r0 = ring(z0), r1 = ring(z1);
-      for (const side of [1, -1]) {
-        for (let k = 0; k + 1 < r0.length; k++) {
-          const p = [[side * r0[k][0], r0[k][1], z0], [side * r1[k][0], r1[k][1], z1], [side * r1[k + 1][0], r1[k + 1][1], z1], [side * r0[k + 1][0], r0[k + 1][1], z0]];
-          const ux = p[1][0] - p[0][0], uy = p[1][1] - p[0][1], uz = p[1][2] - p[0][2];
-          const vx = p[3][0] - p[0][0], vy = p[3][1] - p[0][1], vz = p[3][2] - p[0][2];
-          let nxx = uy * vz - uz * vy, nyy = uz * vx - ux * vz, nzz = ux * vy - uy * vx;
-          const l = Math.hypot(nxx, nyy, nzz) || 1; nxx /= l; nyy /= l; nzz /= l;
-          if (nxx * side < 0) { nxx = -nxx; nyy = -nyy; nzz = -nzz; }
-          const c = colOf((r0[k][1] + r0[k + 1][1]) / 2);
-          mb.ensure(4);
-          const ids = p.map(q => mb.v(q[0], q[1], q[2], nxx, nyy, nzz, ...c));
-          mb.quad(...ids);
-        }
-      }
-      // deck
-      mb.ensure(4);
-      const dc = [0.36, 0.40, 0.38];
-      const d0 = mb.v(-halfB(z0), D, z0, 0, 1, 0, ...dc), d1 = mb.v(halfB(z0), D, z0, 0, 1, 0, ...dc);
-      const d2 = mb.v(halfB(z1), D, z1, 0, 1, 0, ...dc), d3 = mb.v(-halfB(z1), D, z1, 0, 1, 0, ...dc);
-      mb.quad(d0, d1, d2, d3);
-    }
-    // transom
-    mb.ensure(4);
-    const zt = L / 2, hbT = halfB(zt);
-    mb.quad(mb.v(-hbT, D, zt, 0, 0, 1, ...red), mb.v(hbT, D, zt, 0, 0, 1, ...red), mb.v(hbT, -T * 0.6, zt, 0, 0, 1, ...bottom), mb.v(-hbT, -T * 0.6, zt, 0, 0, 1, ...bottom));
-    const box = (x0, x1, y0, y1, z0, z1, c, ctop) => {
-      const faces = [
-        [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1]],
-        [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0, 0, -1]],
-        [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [1, 0, 0]],
-        [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0]],
-        [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], [0, 1, 0]]
-      ];
-      for (const f of faces) {
-        mb.ensure(4);
-        const cc = f[4][1] === 1 && ctop ? ctop : c;
-        mb.quad(...f.slice(0, 4).map(q => mb.v(q[0], q[1], q[2], ...f[4], ...cc)));
-      }
-    };
-    const white = [0.93, 0.93, 0.91], grey = [0.55, 0.57, 0.58];
-    // accommodation block aft with bridge
-    box(-10, 10, D, D + 12, 38, 60, white, grey);
-    box(-9, 9, D + 12, D + 18, 40, 56, white, grey);
-    box(-13, 13, D + 18, D + 21.5, 40, 47, white, [0.2, 0.22, 0.24]);       // bridge + wings
-    box(-12.8, 12.8, D + 19.2, D + 20.8, 39.95, 40.0, [0.10, 0.14, 0.18]);  // bridge windows
-    // funnel
-    box(-3, 3, D + 12, D + 26, 58, 66, [0.92, 0.72, 0.10], [0.1, 0.1, 0.1]);
-    box(-3.05, 3.05, D + 23, D + 26, 57.95, 66.05, [0.1, 0.1, 0.1]);
-    // forecastle, hatches, cranes, mast
-    box(-halfB(-60) * 0.9, halfB(-60) * 0.9, D, D + 2.5, -68, -52, red, [0.36, 0.40, 0.38]);
-    for (const zc of [-40, -18, 4, 24]) box(-8, 8, D, D + 1.6, zc - 8, zc + 8, [0.20, 0.42, 0.30]);
-    box(-0.5, 0.5, D + 2.5, D + 20, -60.5, -59.5, [0.85, 0.85, 0.85]);
-    box(-0.4, 0.4, D + 21.5, D + 30, 43, 44, [0.85, 0.85, 0.85]);
-    return mb;
-  }
-
-  // ---------------- icebergs ----------------
-  const ICO = (() => {
-    const t = (1 + Math.sqrt(5)) / 2;
-    let v = [[-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0], [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t], [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1]]
-      .map(p => { const l = Math.hypot(...p); return p.map(c => c / l); });
-    let f = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]];
-    const levels = [];
-    levels.push({ v: v.map(p => p.slice()), f: f.map(x => x.slice()) });
-    for (let lvl = 0; lvl < 3; lvl++) {
-      const cache = new Map(), nv = v.map(p => p.slice()), nf = [];
-      const mid = (a, b) => {
-        const key = a < b ? `${a}_${b}` : `${b}_${a}`;
-        if (cache.has(key)) return cache.get(key);
-        const p = [(nv[a][0] + nv[b][0]) / 2, (nv[a][1] + nv[b][1]) / 2, (nv[a][2] + nv[b][2]) / 2];
-        const l = Math.hypot(...p);
-        nv.push(p.map(c => c / l));
-        cache.set(key, nv.length - 1);
-        return nv.length - 1;
-      };
-      for (const [a, b, c] of f) { const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a); nf.push([a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]); }
-      v = nv; f = nf;
-      levels.push({ v: v.map(p => p.slice()), f: f.map(x => x.slice()) });
-    }
-    return levels;
-  })();
-
-  function noise3(x, y, z, seed) {
-    const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
-    const fx = x - xi, fy = y - yi, fz = z - zi;
-    const s = t => t * t * (3 - 2 * t);
-    const h = (a, b, c) => hash2(a * 73 + c * 19, b * 37 - c * 11, seed);
-    const l = (a, b, t) => a + (b - a) * t;
-    const u = s(fx), v = s(fy), w = s(fz);
-    return l(l(l(h(xi, yi, zi), h(xi + 1, yi, zi), u), l(h(xi, yi + 1, zi), h(xi + 1, yi + 1, zi), u), v),
-      l(l(h(xi, yi, zi + 1), h(xi + 1, yi, zi + 1), u), l(h(xi, yi + 1, zi + 1), h(xi + 1, yi + 1, zi + 1), u), v), w);
-  }
-
-  function buildBerg(b) {
-    const big = b.size === "large" || b.size === "very_large" || b.size === "medium";
-    const lvl = big ? 3 : b.size === "small" ? 2 : 1;
-    const ico = ICO[lvl];
-    const seed = (b.shape | 0) + 17;
-    const tabular = b.size === "very_large" || (b.size === "large" && seed % 3 === 0);
-    const halfL = Math.max(1.2, b.len / 2), halfW = halfL * (0.62 + 0.3 * hash2(seed, 1, 3));
-    const hTop = Math.max(0.5, b.h), draft = Math.max(1.5, b.draft);
-    const pos = ico.v.map(d => {
-      let [x, y, z] = d;
-      if (tabular) {                                   // superellipsoid → flat top, steep sides
-        const e = 0.25;
-        const sgn = q => Math.sign(q) * Math.pow(Math.abs(q), e);
-        x = sgn(x); z = sgn(z); y = y > 0 ? Math.pow(y, 0.18) : -Math.pow(-y, 0.35);
-      }
-      const n1 = noise3(d[0] * 1.6 + seed, d[1] * 1.6, d[2] * 1.6, seed), n2 = noise3(d[0] * 4.2, d[1] * 4.2 + seed, d[2] * 4.2, seed + 1);
-      const r = 0.72 + 0.42 * n1 + 0.16 * n2;
-      let px = x * halfL * r, pz = z * halfW * r, py;
-      if (y >= 0) {
-        const peak = tabular ? 1 : (0.55 + 0.6 * noise3(d[0] * 2 + 5, 1, d[2] * 2, seed + 2));
-        py = Math.pow(y, tabular ? 1 : 0.9) * hTop * peak * (tabular ? 1 : 1.25) * (0.9 + 0.2 * n2);
-      } else {
-        py = y * draft * (0.85 + 0.3 * n1);
-        px *= 1.25; pz *= 1.25;                        // wider below the waterline
-      }
-      return [px, py, pz];
-    });
-    // smooth normals
-    const nrm = pos.map(() => [0, 0, 0]);
-    for (const [a, bb, c] of ico.f) {
-      const p = pos[a], q = pos[bb], r = pos[c];
-      const ux = q[0] - p[0], uy = q[1] - p[1], uz = q[2] - p[2], vx = r[0] - p[0], vy = r[1] - p[1], vz = r[2] - p[2];
-      const n = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
-      for (const k of [a, bb, c]) { nrm[k][0] += n[0]; nrm[k][1] += n[1]; nrm[k][2] += n[2]; }
-    }
-    const mb = new MeshBuilder();
-    // flat-ish shading for a faceted look: emit per face with face normal blended with vertex normal
-    for (const [a, bb, c] of ico.f) {
-      const p = pos[a], q = pos[bb], r = pos[c];
-      const ux = q[0] - p[0], uy = q[1] - p[1], uz = q[2] - p[2], vx = r[0] - p[0], vy = r[1] - p[1], vz = r[2] - p[2];
-      let fn = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
-      const fl = Math.hypot(...fn) || 1; fn = fn.map(c2 => c2 / fl);
-      const cy = (p[1] + q[1] + r[1]) / 3;
-      const streak = hash2(Math.round(p[0] * 0.5), Math.round(p[2] * 0.5), seed);
-      mb.ensure(3);
-      const ids = [a, bb, c].map(k => {
-        const vn = nrm[k], vl = Math.hypot(...vn) || 1;
-        const n = [0.55 * fn[0] + 0.45 * vn[0] / vl, 0.55 * fn[1] + 0.45 * vn[1] / vl, 0.55 * fn[2] + 0.45 * vn[2] / vl];
-        const up = n[1] / (Math.hypot(...n) || 1);
-        let col;
-        if (cy > 0) {
-          const blue = Math.max(0, 0.5 - up) * (0.5 + 0.5 * streak);
-          col = [0.93 - 0.30 * blue, 0.96 - 0.14 * blue, 1.0 - 0.02 * blue];
-        } else col = [0.55, 0.85, 0.92];
-        return mb.v(pos[k][0], pos[k][1], pos[k][2], n[0], n[1], n[2], ...col);
-      });
-      mb.tri(...ids);
-    }
-    return uploadBuilder(mb);
-  }
-
   // ---------------- near-field floes and ridges ----------------
-  function buildNear(cx, cy, state) {      // cx, cy: map metres of the build centre
+  function buildNear(cx, cy) {      // cx, cy: map metres of the build centre
     const mb = new MeshBuilder();
     // Scales present in the zone.
     const scales = new Set();
@@ -1227,60 +592,6 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     return { meshes: uploadBuilder(mb), cx, cy, floes, ridges };
   }
 
-  function buildRidge(mb, mx, my, dx, dy, L, sail, seed, base) {
-    // mx, my: centre relative to the build centre (map metres, north positive); base: floe top height (m).
-    const nSec = Math.max(4, Math.round(L / 5));
-    const px = -dy, py = dx;
-    const rnd = k => hash2(seed & 0xffff, k, (seed >>> 16) & 0xffff);
-    let prev = null;
-    for (let k = 0; k <= nSec; k++) {
-      const t = k / nSec - 0.5;
-      const taper = Math.sin(Math.PI * (t + 0.5));
-      const hc = Math.max(0.15, sail * (0.55 + 0.45 * rnd(k)) * Math.pow(taper, 0.6));
-      const lat = (rnd(k + 500) - 0.5) * 3;
-      const cxp = mx + dx * L * t + px * lat, cyp = my + dy * L * t + py * lat;
-      const w = 3.0 * hc + 2;
-      const sec = {
-        l: [cxp + px * w, cyp + py * w, base], c: [cxp, cyp, base + hc], r: [cxp - px * w, cyp - py * w, base]
-      };
-      if (prev) {
-        for (const [a0, a1, b0, b1] of [[prev.l, prev.c, sec.l, sec.c], [prev.c, prev.r, sec.c, sec.r]]) {
-          const u = [b0[0] - a0[0], b0[2] - a0[2], -(b0[1] - a0[1])], v = [a1[0] - a0[0], a1[2] - a0[2], -(a1[1] - a0[1])];
-          let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-          const l = Math.hypot(...n) || 1; n = n.map(c => c / l);
-          if (n[1] < 0) n = n.map(c => -c);
-          const b = 0.84 + 0.14 * rnd(k * 3 + (a0 === prev.l ? 1 : 2));
-          const col = [0.90 * b, 0.94 * b, 0.98 * b];
-          mb.ensure(4);
-          const q = [a0, b0, b1, a1].map(p => mb.v(p[0], p[2], -p[1], ...n, ...col));
-          mb.quad(...q);
-        }
-      }
-      // rubble blocks along the crest
-      if (k % 2 === 1) {
-        const s = 0.4 + 1.2 * rnd(k + 900) * Math.min(1, sail / 1.5);
-        const bx = sec.c[0] + (rnd(k + 1300) - 0.5) * w * 0.8, by = sec.c[1] + (rnd(k + 1700) - 0.5) * w * 0.8;
-        const bz = base + hc * (0.4 + 0.5 * rnd(k + 2100));
-        const a = rnd(k + 2500) * Math.PI;
-        const ca = Math.cos(a), sa = Math.sin(a);
-        const corner = (ux, uy, uz) => [bx + (ux * ca - uy * sa) * s, by + (ux * sa + uy * ca) * s, bz + uz * s * 0.7];
-        const b = 0.86 + 0.14 * rnd(k + 3000);
-        const col = [0.88 * b, 0.93 * b, 0.98 * b];
-        const fcs = [[[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1], [0, 1, 0]],
-          [[-1, -1, -1], [1, -1, -1], [1, -1, 1], [-1, -1, 1], [sa, 0.2, -ca]],
-          [[1, 1, -1], [-1, 1, -1], [-1, 1, 1], [1, 1, 1], [-sa, 0.2, ca]],
-          [[1, -1, -1], [1, 1, -1], [1, 1, 1], [1, -1, 1], [ca, 0.2, sa]],
-          [[-1, 1, -1], [-1, -1, -1], [-1, -1, 1], [-1, 1, 1], [-ca, 0.2, -sa]]];
-        for (const f of fcs) {
-          mb.ensure(4);
-          const q = f.slice(0, 4).map(c => corner(...c)).map(p => mb.v(p[0], p[2], -p[1], f[4][0], f[4][1], -f[4][2], ...col));
-          mb.quad(...q);
-        }
-      }
-      prev = sec;
-    }
-  }
-
   function iceTopJS(h) {
     const sm = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
     const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
@@ -1301,7 +612,7 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
       const nxx = -(by - ay) / l * w, nyy = (bx - ax) / l * w;
       const base = pos.length / 3;
       for (const [x, y] of [[ax + nxx, ay + nyy], [ax - nxx, ay - nyy], [bx - nxx, by - nyy], [bx + nxx, by + nyy]]) {
-        pos.push(x, 0.6, -y); col.push(215, 60, 185, 95);
+        pos.push(x, 0.6, -y); col.push(192, 24, 120, 120);
       }
       idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
     }
@@ -1425,7 +736,7 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
         (near.version !== ice.version && wall - near.wall > 900)) {
       if (near) freeMesh(near.meshes);
       const tb = performance.now();
-      near = buildNear(shipMx, shipMy, state);
+      near = buildNear(shipMx, shipMy);
       near.buildMs = Math.round(performance.now() - tb);
       near.wall = wall;
       near.version = ice.version;
@@ -1437,9 +748,9 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     const s = cam.s[cam.mode];
     let eye, target, fov = 50 * DEG;
     if (cam.mode === "bridge") {
-      const back = 38.5;                                // just forward of the wheelhouse front
+      const back = 37.6;                                // just forward of the wheelhouse front
       const yaw = hdg + s.yaw * DEG, pitch = s.pitch * DEG;
-      eye = [-fwd[0] * back, 28.5, -fwd[2] * back];
+      eye = [-fwd[0] * back, 25.2, -fwd[2] * back];
       const d = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
       target = [eye[0] + d[0] * 100, eye[1] + d[1] * 100, eye[2] + d[2] * 100];
       fov = s.fov * DEG;
@@ -1466,15 +777,16 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
     const fogS = Math.min(1, 250 / Math.max(250, eye[1]));
     const sun = sunDirection(chart?.date, state.clock, state.lat ?? 80, state.lon ?? 18);
     const sunK = Math.max(0.25, Math.min(1, vis / 4));
-    const sunCol = [1.0 * sunK, 0.95 * sunK, 0.86 * sunK];
-    const amb = [0.50 + 0.25 * (1 - sunK), 0.55 + 0.25 * (1 - sunK), 0.63 + 0.22 * (1 - sunK)];
-    const zenith = [0.30, 0.50, 0.74], horizon = [0.80, 0.86, 0.91];
+    const low = 1 - Math.min(1, sun[1] / 0.5);           // 1 at the horizon, 0 at 30° and higher: warmer light
+    const sunCol = [(1.08 + 0.2 * low) * sunK, (0.97 - 0.02 * low) * sunK, (0.80 - 0.18 * low) * sunK];
+    const amb = [0.42 + 0.33 * (1 - sunK), 0.50 + 0.30 * (1 - sunK), 0.62 + 0.23 * (1 - sunK)];
+    const zenith = [0.27, 0.46, 0.68], horizon = [0.80, 0.85, 0.88];
     const fogCol = [0.80 - 0.04 * foggy, 0.84 - 0.03 * foggy, 0.88 - 0.03 * foggy];
     const waterDeep = [0.03, 0.10, 0.13];
 
     gl.viewport(0, 0, vw, vh);
     gl.clearColor(fogCol[0], fogCol[1], fogCol[2], 1);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
 
     // ---- sky ----
     {
@@ -1498,7 +810,7 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
       gl.bindBuffer(gl.ARRAY_BUFFER, G.sky.buf);
       gl.enableVertexAttribArray(pr.a.aPos); gl.vertexAttribPointer(pr.a.aPos, 2, gl.FLOAT, false, 0, 0);
       gl.uniform3fv(pr.u.uSunDir, sun); gl.uniform3fv(pr.u.uZenith, zenith); gl.uniform3fv(pr.u.uHorizon, horizon);
-      gl.uniform3fv(pr.u.uFogCol, fogCol); gl.uniform3fv(pr.u.uSunCol, sunCol); gl.uniform1f(pr.u.uFoggy, foggy);
+      gl.uniform3fv(pr.u.uFogCol, fogCol); gl.uniform3fv(pr.u.uSunCol, sunCol); gl.uniform1f(pr.u.uFoggy, foggy); gl.uniform1f(pr.u.uTime, now);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       disableAttribs();
     }
@@ -1547,6 +859,8 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
       if (near && !debug.noNear) drawLit(near.meshes, [near.cx - O[0], 0, -near.cy - O[2]], IDENT, 1);
       // icebergs
       const maxD = Math.min(26000, 5 / fogK);
+      casters.length = 0;
+      const solid = (meshes, offset, model) => { drawLit(meshes, offset, model); casters.push([meshes, offset, model]); };
       const live = new Set();
       for (const b of state.bergs || []) {
         const bx = b.x * NM, by = b.y * NM;
@@ -1554,19 +868,14 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
         const key = `${b.id}|${b.size}|${b.h}|${b.len}|${b.draft}|${b.shape}`;
         live.add(key);
         let m = bergMeshes.get(key);
-        if (!m) { m = buildBerg(b); bergMeshes.set(key, m); }
-        drawLit(m, rel(bx, by, 0), rotY(((b.shape | 0) % 360) * DEG));
+        if (!m) { m = uploadBuilder(buildBerg(b)); bergMeshes.set(key, m); }
+        solid(m, rel(bx, by, 0), rotY(((b.shape | 0) % 360) * DEG));
       }
       for (const [k, m] of bergMeshes) if (!live.has(k) && bergMeshes.size > 64) { freeMesh(m); bergMeshes.delete(k); }
-      // own ship
-      drawLit(G.ship, [0, 0, 0], rotY(-hdg));
-      // other vessels (icebreaker), scaled from the own-ship mesh by length
-      for (const v of state.vessels || []) {
+      solid(G.ship, [0, 0, 0], rotY(-hdg));
+      for (const v of state.vessels || []) {            // the icebreaker
         const vx = v.x * NM, vy = v.y * NM;
-        if (Math.hypot(vx - shipMx, vy - shipMy) > maxD) continue;
-        const m = rotY(-(v.hdg ?? 0) * DEG), k = (v.len ?? 150) / 150;
-        for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++) m[c * 4 + r] *= k;
-        drawLit(G.ib, rel(vx, vy, 0), m);
+        if (Math.hypot(vx - shipMx, vy - shipMy) <= maxD) solid(G.ib, rel(vx, vy, 0), rotY(-(v.hdg ?? 0) * DEG));
       }
       disableAttribs();
     }
@@ -1685,6 +994,28 @@ export function createView3D(canvas, { world, ice, chart, debug = {} } = {}) {
       gl.drawElements(gl.TRIANGLES, G.icePlane.count, gl.UNSIGNED_SHORT, 0);
       disableAttribs();
       gl.activeTexture(gl.TEXTURE0);
+    }
+
+    // ---- shadows ----
+    // Ships and bergs flattened along the sun ray onto the ice; the stencil keeps overlapping triangles from
+    // darkening twice. In fog there is no sun to cast them.
+    const dark = 0.5 * (1 - foggy) * sunK;
+    if (dark > 0.02) {
+      const pr = P.shadow, u = pr.u;
+      gl.useProgram(pr.p);
+      gl.uniformMatrix4fv(u.uProj, false, proj); gl.uniformMatrix4fv(u.uView, false, view);
+      gl.uniform3fv(u.uSunDir, sun); gl.uniform1f(u.uDark, dark); gl.uniform1f(u.uFogK, fogK * fogS); gl.uniform3fv(u.uCamRel, camRel);
+      gl.depthMask(false);
+      gl.enable(gl.STENCIL_TEST); gl.stencilFunc(gl.EQUAL, 0, 0xff); gl.stencilOp(gl.KEEP, gl.KEEP, gl.INCR);
+      for (const [meshes, offset, model] of casters) {
+        gl.uniform3fv(u.uOffset, offset); gl.uniformMatrix4fv(u.uModel, false, model);
+        for (const m of meshes) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, m.p); gl.enableVertexAttribArray(pr.a.aPos); gl.vertexAttribPointer(pr.a.aPos, 3, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.ib); gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_SHORT, 0);
+        }
+      }
+      gl.disable(gl.STENCIL_TEST);
+      disableAttribs();
     }
 
     // ---- active route ----

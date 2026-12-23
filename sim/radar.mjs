@@ -90,12 +90,31 @@ export function createRadar(seed = 1) {
   };
   const tracks = new Map();            // id -> track
   let lastScan = { X: -1, S: -1 };
-  const radar = { tracks, update, reset, summary: null };
+  // The assured growler range walks both bands outward in 0.05 nm steps, and its inputs change only during a ramp.
+  let assured = { key: "", nm: 0 };
+  function assuredGrowler(env, ctOwn) {
+    const key = `${env.seaState}|${env.snowMmH}|${env.lossDb?.X}|${env.lossDb?.S}|${env.iceMode}|${ctOwn}`;
+    if (key !== assured.key) assured = { key, nm: assuredRange("growler", env, ctOwn) };
+    return assured.nm;
+  }
+  const radar = { tracks, update, reset, snapshot, restore, summary: null };
 
   function reset() {
+    rng.state = seed * 7919 + 17;      // the same noise again after every reset
     tracks.clear();
     lastScan = { X: -1, S: -1 };
     radar.summary = null;
+  }
+
+  function snapshot() {
+    return { rng: rng.state, tracks: structuredClone(tracks), lastScan: { ...lastScan }, summary: radar.summary };
+  }
+  function restore(s) {
+    rng.state = s.rng;
+    tracks.clear();
+    for (const [id, tr] of structuredClone(s.tracks)) tracks.set(id, tr);
+    lastScan = { ...s.lastScan };
+    radar.summary = s.summary;
   }
 
   /**
@@ -168,7 +187,7 @@ export function createRadar(seed = 1) {
         growlerNm: Math.round(detRange("growler", b, env) * 100) / 100,
         bergyBitNm: Math.round(detRange("bergy_bit", b, env) * 100) / 100
       }])),
-      growlerAssuredNm: assuredRange("growler", env, ctOwn),
+      growlerAssuredNm: assuredGrowler(env, ctOwn),
       iceMode: Boolean(env.iceMode),
       tracked: [...tracks.values()].filter(tr => tr.tracked).length,
       growlersTracked

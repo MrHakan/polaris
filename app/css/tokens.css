@@ -1,0 +1,120 @@
+/* tokens.css — one design language in three brightness levels, like the day / dusk / night palettes of an ECDIS.
+ *
+ * Chrome is console enamel: the grey-green of ship control rooms, quiet next to the loud colours of an ice chart.
+ * Magenta is the chart's own ink for "attention, navigator". Here it means one thing only: where this ship is
+ * going — the route, the ordered speed, the playhead, and the controls that move her.
+ */
+
+@font-face { font-family: B612; font-weight: 400; font-display: swap; src: url("../fonts/b612-latin-400-normal.woff2") format("woff2"); }
+@font-face { font-family: B612; font-weight: 700; font-display: swap; src: url("../fonts/b612-latin-700-normal.woff2") format("woff2"); }
+
+:root {
+  color-scheme: light;
+  --console: #c3d1c7;
+  --panel: #e3eae3;
+  --paper: #f8f9f4;
+  --ink: #12231d;
+  --ink-2: #3f544a;
+  --ink-3: #5d7267;
+  --line: #a3b6aa;
+  --line-soft: #ccd8cf;
+  --mag: #b0126b;
+  --mag-ink: #ffffff;
+  --mag-soft: #f3dce8;
+  --ok: #1c7449;      --ok-soft: #d3e8d9;
+  --warn: #9a5700;    --warn-soft: #f8e3bd;
+  --bad: #b3261e;     --bad-soft: #f8d8d3;
+  --info: #2b5f8a;    --info-soft: #d7e5ef;
+  --bar-ok: #3a9a68;  --bar-warn: #d98a1f; --bar-bad: #cf3f34;
+  --shadow: 0 1px 0 #ffffff80 inset, 0 10px 30px #12231d2e;
+  --font: B612, "Segoe UI", system-ui, sans-serif;
+  --r: 5px;
+}
+
+:root[data-light="dusk"] {
+  color-scheme: dark;
+  --console: #26362f;
+  --panel: #1c2923;
+  --paper: #14201b;
+  --ink: #dfe9e2;
+  --ink-2: #aabdb2;
+  --ink-3: #8aa094;
+  --line: #45594f;
+  --line-soft: #2e4038;
+  --mag: #ff7cbd;
+  --mag-ink: #2a0418;
+  --mag-soft: #4a2238;
+  --ok: #74d3a0;      --ok-soft: #1d4231;
+  --warn: #f3b65b;    --warn-soft: #4a3512;
+  --bad: #ff9184;     --bad-soft: #572420;
+  --info: #90c4ea;    --info-soft: #1f3b4f;
+  --bar-ok: #4fae7e;  --bar-warn: #d99432; --bar-bad: #e0594c;
+  --shadow: 0 10px 30px #00000080;
+}
+
+/* Night: dark-adapted eyes. Everything is dimmed; only alarms and the route stay above the floor. */
+:root[data-light="night"] {
+  color-scheme: dark;
+  --console: #0d1411;
+  --panel: #0a100d;
+  --paper: #060a08;
+  --ink: #93a69b;
+  --ink-2: #74877c;
+  --ink-3: #64766c;
+  --line: #25332c;
+  --line-soft: #18221d;
+  --mag: #c75a93;
+  --mag-ink: #14040c;
+  --mag-soft: #2c1220;
+  --ok: #4f9470;      --ok-soft: #0d2018;
+  --warn: #b5823a;    --warn-soft: #251a08;
+  --bad: #d0605a;     --bad-soft: #341210;
+  --info: #5b88a8;    --info-soft: #0f1f2a;
+  --bar-ok: #2f6f50;  --bar-warn: #8c6124; --bar-bad: #96403a;
+  --shadow: 0 10px 30px #000000c0;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--console); color: var(--ink); font: 400 13px/1.45 var(--font);
+  -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent;
+}
+h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+button, select, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+table { border-collapse: collapse; }
+canvas { display: block; }
+:focus-visible { outline: 2px solid var(--mag); outline-offset: 2px; }
+::selection { background: var(--mag-soft); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ---- shared controls ---- */
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); overflow: hidden; }
+.seg button { border: 0; background: none; padding: 0 11px; min-height: 30px; color: var(--ink-2); white-space: nowrap; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button:hover { color: var(--ink); background: var(--paper); }
+.seg button:is([aria-pressed="true"], [aria-selected="true"]) { background: var(--ink); color: var(--paper); }
+.seg button:focus-visible { outline-offset: -3px; }
+
+.tool {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 32px; min-height: 32px; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); color: var(--ink); list-style: none;
+}
+.tool:hover { background: var(--paper); }
+.tool[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.tool::-webkit-details-marker { display: none; }
+.btn { min-height: 36px; padding: 0 16px; border: 1px solid var(--line); border-radius: var(--r); background: var(--paper); color: var(--ink); }
+.btn:hover { border-color: var(--ink-3); }
+.btn-primary { background: var(--mag); border-color: var(--mag); color: var(--mag-ink); font-weight: 700; }
+.btn-primary:hover { border-color: var(--ink); }
+.link { border: 0; background: none; padding: 4px 6px; margin: -4px 0; color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line); }
+.link:hover { color: var(--ink); text-decoration-color: currentColor; }
+select, input:is([type="number"], [type="time"], [type="search"]) {
+  min-height: 32px; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--r); background: var(--paper); color: var(--ink);
+}
+input:is([type="range"], [type="checkbox"]) { accent-color: var(--ink); }
+
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
