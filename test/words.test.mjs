@@ -11,8 +11,9 @@ import { logCsv, reportMarkdown } from "../app/report.mjs";
 const clean = text => { assert.ok(text.length > 3 && !/undefined|NaN|null|\[object/.test(text), text); return text; };
 const order = s => { const o = readOrder(s); for (const k of ["badge", "headline", "why", "next"]) clean(o[k]); return o; };
 
-test("chart data: the passage plan stays in safe water", () => {
+test("chart data: every iceberg floats, and the passage plan stays in safe water", () => {
   const { world, safetyDepthM } = createSim(chart);
+  for (const b of chart.bergs) assert.ok(!world.isLand(b.x, b.y), `${b.id} is on land`);
   for (const wp of chart.route.waypoints) assert.ok(world.depthAt(wp.x, wp.y) > safetyDepthM, `${wp.name} is shallow`);
 });
 
